@@ -943,6 +943,7 @@ class compute_metric_early_predict:
             falls_tp, falls_fp, falls_fn = self.find_tpfpfn(detected_falls_idx, gt_start_falls, gt_predict_frames)
             tpr.append(len(falls_tp) / n_gt_falls)
             fpr.append(len(falls_fp))
+
         return tpr, fpr
 
 # ----------------------------------------------------------------------------
@@ -957,9 +958,14 @@ def plot_fall_window(gt_frame, centroidZ_history, loss_histories,
                      mark_detections=None, labeled_detections=None,
                      centroidZ_thr_line=None,
                      subtitle=None,
-                     save_path=None):
+                     save_path=None,
+                     centroidVz_histories=None,
+                     right_axis="anomaly",
+                     predicted_point=None,
+                     ylim_left=None,
+                     ylim_right=None):
     """
-    Dual-axis plot: centroidZ (left y) + anomaly scores (right y) around gt_frame.
+    Dual-axis plot: centroidZ (left y) + secondary signal (right y) around gt_frame.
 
     Args:
         gt_frame: center frame index
@@ -969,10 +975,15 @@ def plot_fall_window(gt_frame, centroidZ_history, loss_histories,
         win_len: anomaly window length for alignment (default 10)
         title: plot title
         gt_label: label for the GT vertical line
-        threshold_line: if set, draw horizontal line on anomaly axis
+        threshold_line: number or list of (value, color, label) tuples for horizontal lines on anomaly axis
         mark_detections: list of frame indices to mark with vertical lines
         labeled_detections: list of (frame, color, label) tuples for labeled vertical lines
         centroidZ_thr_line: if set, draw horizontal line on centroidZ axis
+        centroidVz_histories: dict of {name: (vz_array, color)}, per-frame (no alignment)
+        right_axis: "anomaly" (default) or "velocity" — which signal goes on right y-axis
+        predicted_point: tuple (frame, z_value, label) to plot a marker on centroidZ axis
+        ylim_left: tuple (ymin, ymax) for left y-axis, or None for auto-scale
+        ylim_right: tuple (ymin, ymax) for right y-axis, or None for auto-scale
     """
     gt_frame = int(gt_frame)
     plot_lo = max(0, gt_frame - plot_margin)
@@ -992,14 +1003,43 @@ def plot_fall_window(gt_frame, centroidZ_history, loss_histories,
     ax1.plot(frames, centroidZ_history[plot_lo:plot_hi], "k-", linewidth=2, label="centroidZ")
     ax1.tick_params(axis="y", labelcolor="k")
 
+    if predicted_point is not None:
+        pf, pz, plabel = predicted_point
+        ax1.scatter([pf], [pz], marker='*', s=150, color='purple', zorder=5, label=plabel)
+
     ax2 = ax1.twinx()
-    ax2.set_ylabel("Anomaly Score (aligned)", color="gray")
-    for name, (loss_arr, color) in loss_histories.items():
-        ax2.plot(anom_frames, loss_arr[anom_lo:anom_hi], color + "-", linewidth=1.5, label=name)
+
+    if right_axis == "velocity":
+        # Right axis: centroidVz traces (per-frame, no alignment needed)
+        ax2.set_ylabel("CentroidVz (m/s)", color="gray")
+        if centroidVz_histories:
+            for name, (vz_arr, color) in centroidVz_histories.items():
+                ax2.plot(frames, vz_arr[plot_lo:plot_hi], color + "-", linewidth=1.5, label=name)
+        # Left axis also gets anomaly traces (aligned)
+        for name, (loss_arr, color) in loss_histories.items():
+            ax1.plot(anom_frames, loss_arr[anom_lo:anom_hi], color + "-", linewidth=1.5, label=name)
+    else:
+        # Right axis: anomaly scores (aligned)
+        ax2.set_ylabel("Anomaly Score", color="gray")
+        for name, (loss_arr, color) in loss_histories.items():
+            ax2.plot(anom_frames, loss_arr[anom_lo:anom_hi], color + "-", linewidth=1.5, label=name)
+        # Left axis also gets centroidVz traces (per-frame)
+        if centroidVz_histories:
+            for name, (vz_arr, color) in centroidVz_histories.items():
+                ax1.plot(frames, vz_arr[plot_lo:plot_hi], color + "-", linewidth=1.5, label=name)
     ax2.tick_params(axis="y", labelcolor="gray")
+    if ylim_left is not None:
+        ax1.set_ylim(ylim_left)
+    if ylim_right is not None:
+        ax2.set_ylim(ylim_right)
 
     if threshold_line is not None:
-        ax2.axhline(y=threshold_line, color="gray", linestyle="--", alpha=0.5, label=f"threshold={threshold_line}")
+        thr_ax = ax2 if right_axis == "anomaly" else ax1
+        if isinstance(threshold_line, (int, float)):
+            thr_ax.axhline(y=threshold_line, color="gray", linestyle="--", alpha=0.5, label=f"threshold={threshold_line}")
+        else:
+            for thr_val, thr_color, thr_label in threshold_line:
+                thr_ax.axhline(y=thr_val, color=thr_color, linestyle="--", alpha=0.5, label=thr_label)
 
     ax1.axvline(x=gt_frame, color="orange", linestyle="--", linewidth=2, label=f"{gt_label}={gt_frame}")
 
@@ -1645,26 +1685,27 @@ for gap in [1, 2, 3]:
         plt.show()
 
 
+
 # ----------------------------------------------------------------------------
 
 # Cell 19
 # --- Combined comparison plot (selected configs, one plot per gap) ---
 combined_configs_06 = [
-    ('Vz-projection p=2,s=1.5,cz=0.6',  'velocity', True,  1.5, 2.0, 0.6, 'm'),
-    ('Vz-projection p=1,s=3.5,cz=0.6',  'velocity', True,  3.5, 1.0, 0.6, 'g'),
-    ('Vz-projection p=1.5,s=4,cz=0.6',  'velocity', True,  4.0, 1.5, 0.6, 'c'),
-    ('Vz-projection unweighted',  'velocity',       False, 1.0, 1.0, 0.6, 'b'),
-    ('backward-drop cZ=0.6',       'drop',     False, 1.0, 1.0, 0.6, 'k'),
-    ('backward-drop cZ=0.4',       'drop',     False, 1.0, 1.0, 0.4, 'r'),
+    ('MVP-Algorithm p=2,s=1.5,cz=0.6',  'velocity', True,  1.5, 2.0, 0.6, 'm'),
+    ('MVP-Algorithm p=1,s=3.5,cz=0.6',  'velocity', True,  3.5, 1.0, 0.6, 'g'),
+    ('MVP-Algorithm p=1.5,s=4,cz=0.6',  'velocity', True,  4.0, 1.5, 0.6, 'c'),
+    ('MVP-Algorithm p=0,s=0,cz=0.6',  'velocity',       True, 0.0, 0.0, 0.6, 'b'),
+    ('Basic-Algorithm cZ=0.6',       'drop',     False, 1.0, 1.0, 0.6, 'k'),
+    ('Basic-Algorithm cZ=0.4',       'drop',     False, 1.0, 1.0, 0.4, 'r'),
 ]
 
 combined_configs_08 = [
-    ('Vz-projection p=2,s=1.5,cz=0.8',  'velocity', True,  1.5, 2.0, 0.8, 'm'),
-    ('Vz-projection p=1,s=3.5,cz=0.8',  'velocity', True,  3.5, 1.0, 0.8, 'g'),
-    ('Vz-projection p=1.5,s=4,cz=0.8',  'velocity', True,  4.0, 1.5, 0.8, 'c'),
-    ('Vz-projection unweighted',  'velocity', False,  1.0, 1.0, 0.8, 'b'),
-    ('backward-drop cZ=0.6',       'drop',     False, 1.0, 1.0, 0.6, 'k'),
-    ('backward-drop cZ=0.4',       'drop',     False, 1.0, 1.0, 0.4, 'r'),
+    ('MVP-Algorithm p=2,s=1.5,cz=0.8',  'velocity', True,  1.5, 2.0, 0.8, 'm'),
+    ('MVP-Algorithm p=1,s=3.5,cz=0.8',  'velocity', True,  3.5, 1.0, 0.8, 'g'),
+    ('MVP-Algorithm p=1.5,s=4,cz=0.8',  'velocity', True,  4.0, 1.5, 0.8, 'c'),
+    ('MVP-Algorithm p=0,s=0,cz=0.6',  'velocity', True,  0.0, 0.0, 0.8, 'b'),
+    ('Basic-Algorithm cZ=0.6',       'drop',     False, 1.0, 1.0, 0.6, 'k'),
+    ('Basic-Algorithm cZ=0.4',       'drop',     False, 1.0, 1.0, 0.4, 'r'),
 ]
 combined_configs_list = [combined_configs_06, combined_configs_08]
 
@@ -1683,14 +1724,14 @@ for combined_configs in combined_configs_list:
               weighted=weighted, weight_scale=scale, weight_power=power,
           )
           plt.plot(fpr, tpr, color=color, linestyle='-',
-                  linewidth=2, label=f'HVRAE ({cfg_name})')
+                  linewidth=2, label=f'{cfg_name}')
 
-      plt.xlim(-0.1, 31)
-      plt.xticks(np.arange(0, 32, 2))
+      plt.xlim(-0.1, 14)
+      plt.xticks(np.arange(0, 14, 1))
       plt.ylim(0.0, 1.1)
-      plt.title(f'DS2 Combined ROC (anomaly sweep, gap={gap})')
+      plt.title(f'TPR vs Number Of False Alarms')
       plt.xlabel('Number of False Alarms')
-      plt.ylabel('True Fall Detection Rate')
+      plt.ylabel('True Fall Detection Rate (Recall)')
       plt.legend(loc='lower right', fontsize='small')
       plt.tight_layout()
       plt.show()
@@ -1828,9 +1869,6 @@ print(f"Velocity unweighted:       {len(vel_unw_tp)} TP / {len(vel_unw_fp)} FP /
 
 # Cell 22
 # --- Milestone 3 Demo ---
-import os
-_ds2_dir = os.path.join(project_path, 'data', 'DS2')
-assert os.path.isdir(_ds2_dir), f'DS2 directory not found: {_ds2_dir} — is Google Drive mounted?'
 # Use the first weighted-only fall from the classifier cell above
 DEMO_FALL_IDX = weighted_only_falls[0][0]
 demo_gap = 2
@@ -1850,34 +1888,25 @@ vel_dets, _ = calc.detect_falls(
     centroidVz_history=centroidVz_history,
     weighted=True, weight_scale=3.5, weight_power=1.0,
 )
-vel_unw_dets, _ = calc.detect_falls(
-    HVRAE_loss_history, centroidZ_history, anomaly_thr,
-    centroidZ_thr=0.6, method='velocity',
-    centroidVz_history=centroidVz_history,
-    weighted=False,
-)
 
 # Find first detected frame near gt_hit for each method
 drop_near = sorted([d for d in drop_dets if gt_hit - 30 <= d <= gt_hit + 30])
 vel_near = sorted([d for d in vel_dets if gt_hit - 30 <= d <= gt_hit + 30])
-vel_unw_near = sorted([d for d in vel_unw_dets if gt_hit - 30 <= d <= gt_hit + 30])
 
 # Build labeled detections (first detected frame only, per method)
 labeled = []
 if drop_near:
     labeled.append((drop_near[0], "blue", f"Drop first={drop_near[0]}"))
-if vel_unw_near:
-    labeled.append((vel_unw_near[0], "green", f"Vel-unweighted first={vel_unw_near[0]}"))
 if vel_near:
-    labeled.append((vel_near[0], "magenta", f"Vel-weighted first={vel_near[0]}"))
+    labeled.append((vel_near[0], "magenta", f"MVP first={vel_near[0]}"))
 
 plot_fall_window(
     gt_frame=gt_hit,
     centroidZ_history=centroidZ_history,
-    loss_histories={"HVRAE": (HVRAE_loss_history, "r")},
+    loss_histories={"Anomaly Score": (HVRAE_loss_history, "r")},
     gt_label="gt_start_fall",
-    title="Milestone 3 Demo \u2014 Drop vs Velocity Detection",
-    subtitle=f"gap={demo_gap}, anomaly_thr={anomaly_thr}, centroidZ_thr=0.6",
+    title="Basic vs MVP prediction",
+    subtitle=f"gap={demo_gap}, eff_anomaly_thr={anomaly_thr}, centroidZ_thr=0.6, scale=3.5, power=1.0",
     threshold_line=anomaly_thr,
     labeled_detections=labeled,
     save_path=os.path.join(project_path, 'data', 'DS2', 'milestone3_demo.png'),
@@ -1886,11 +1915,9 @@ plot_fall_window(
 # TP/FN classification for this specific fall
 drop_tp, _, drop_fn = calc.find_tpfpfn(drop_dets, gt_start_falls, gt_predict_frames)
 vel_tp, _, vel_fn = calc.find_tpfpfn(vel_dets, gt_start_falls, gt_predict_frames)
-vel_unw_tp, _, vel_unw_fn = calc.find_tpfpfn(vel_unw_dets, gt_start_falls, gt_predict_frames)
 
 print(f"\n--- Summary (gt_frame={gt_hit}, gap={demo_gap}, anomaly_thr={anomaly_thr}) ---")
 print(f"Drop:             {'TP' if DEMO_FALL_IDX in set(drop_tp) else 'FN'}  first detection: {drop_near[0] if drop_near else 'none'}")
-print(f"Vel-unweighted:   {'TP' if DEMO_FALL_IDX in set(vel_unw_tp) else 'FN'}  first detection: {vel_unw_near[0] if vel_unw_near else 'none'}")
 print(f"Vel-weighted:     {'TP' if DEMO_FALL_IDX in set(vel_tp) else 'FN'}  first detection: {vel_near[0] if vel_near else 'none'}")
 
 # ----------------------------------------------------------------------------
@@ -1941,48 +1968,112 @@ for gap in [1, 2, 3]:
 # ----------------------------------------------------------------------------
 
 # Cell 24
-# --- Estimated vs actual centroidZ around GT falls ---
-centroidVz_numerical = numerical_velocity(centroidZ_history)
-centroidZ_np = np.array(centroidZ_history)
+# # --- Estimated vs actual centroidZ around GT falls ---
+# centroidVz_numerical = numerical_velocity(centroidZ_history)
+# centroidZ_np = np.array(centroidZ_history)
 
-for gap in [1, 2, 3]:
-    for fi, gt_hit in enumerate(gt_start_falls):
-        gt_hit = int(gt_hit)
-        margin = 30
-        plot_lo = max(0, gt_hit - margin)
-        plot_hi = min(len(centroidZ_history), gt_hit + margin + 1)
-        frames = np.arange(plot_lo, plot_hi)
+# for gap in [1, 2, 3]:
+#     for fi, gt_hit in enumerate(gt_start_falls):
+#         gt_hit = int(gt_hit)
+#         margin = 30
+#         plot_lo = max(0, gt_hit - margin)
+#         plot_hi = min(len(centroidZ_history), gt_hit + margin + 1)
+#         frames = np.arange(plot_lo, plot_hi)
 
-        actual_Z = centroidZ_np[plot_lo:plot_hi]
+#         actual_Z = centroidZ_np[plot_lo:plot_hi]
 
-        # Estimated Z using radar Vz
-        est_radar = np.array([
-            centroidZ_np[f] + centroidVz_history[f] * gap * 0.1
-            for f in range(plot_lo, plot_hi)
-        ])
+#         # Estimated Z using radar Vz
+#         est_radar = np.array([
+#             centroidZ_np[f] + centroidVz_history[f] * gap * 0.1
+#             for f in range(plot_lo, plot_hi)
+#         ])
 
-        # Estimated Z using numerical Vz
-        est_numerical = np.array([
-            centroidZ_np[f] + centroidVz_numerical[f] * gap * 0.1
-            for f in range(plot_lo, plot_hi)
-        ])
+#         # Estimated Z using numerical Vz
+#         est_numerical = np.array([
+#             centroidZ_np[f] + centroidVz_numerical[f] * gap * 0.1
+#             for f in range(plot_lo, plot_hi)
+#         ])
 
-        fig, ax = plt.subplots(figsize=(12, 4))
-        ax.plot(frames, actual_Z, 'k-', linewidth=2, label='Actual centroidZ')
-        ax.plot(frames, est_radar, 'r--', linewidth=1.5, label=f'Est. (radar Vz, gap={gap})')
-        ax.plot(frames, est_numerical, 'b:', linewidth=1.5, label=f'Est. (numerical Vz, gap={gap})')
-        ax.axvline(x=gt_hit, color='orange', linestyle='--', linewidth=2, label=f'GT fall={gt_hit}')
-        ax.axhline(y=0.6, color='gray', linestyle='--', alpha=0.5, label='centroidZ thr=0.6')
-        ax.set_xlabel('Frame')
-        ax.set_ylabel('CentroidZ (m)')
-        ax.set_title(f'GT fall {fi+1}/{len(gt_start_falls)}: frame {gt_hit}, gap={gap}')
-        ax.legend(loc='upper right', fontsize='small')
-        plt.tight_layout()
-        plt.show()
+#         fig, ax = plt.subplots(figsize=(12, 4))
+#         ax.plot(frames, actual_Z, 'k-', linewidth=2, label='Actual centroidZ')
+#         ax.plot(frames, est_radar, 'r--', linewidth=1.5, label=f'Est. (radar Vz, gap={gap})')
+#         ax.plot(frames, est_numerical, 'b:', linewidth=1.5, label=f'Est. (numerical Vz, gap={gap})')
+#         ax.axvline(x=gt_hit, color='orange', linestyle='--', linewidth=2, label=f'GT fall={gt_hit}')
+#         ax.axhline(y=0.6, color='gray', linestyle='--', alpha=0.5, label='centroidZ thr=0.6')
+#         ax.set_xlabel('Frame')
+#         ax.set_ylabel('CentroidZ (m)')
+#         ax.set_title(f'GT fall {fi+1}/{len(gt_start_falls)}: frame {gt_hit}, gap={gap}')
+#         ax.legend(loc='upper right', fontsize='small')
+#         plt.tight_layout()
+#         plt.show()
 
 # ----------------------------------------------------------------------------
 
 # Cell 25
+# --- Fall signal overview (single GT fall) ---
+fall_idx = 0  # which GT fall to visualize
+gt_hit = int(gt_start_falls[fall_idx])
+plot_fall_window(
+    gt_frame=gt_hit,
+    centroidZ_history=centroidZ_history,
+    loss_histories={"HVRAE": (HVRAE_loss_history, "r")},
+    centroidVz_histories={"CentroidVz (radar)": (centroidVz_history, "b")},
+    right_axis="velocity",
+    gt_label="gt_start_fall",
+    title=f"Fall Signal Overview (GT fall frame {gt_hit})",
+)
+
+# ----------------------------------------------------------------------------
+
+# Cell 26
+# --- Weighted Velocity Fall Detail ---
+demo_gap = 2
+frame_duration = 0.1
+weight_scale = 3.5
+weight_power = 1.0
+win_len = 10
+margin = 15
+# anomaly_thr is set by the classifier sweep in Cell 21
+
+gt_hit = int(gt_start_falls[DEMO_FALL_IDX])
+end_win = gt_hit - demo_gap
+start_win = end_win - (win_len - 1)
+estimated_Z = centroidZ_history[end_win] + centroidVz_history[end_win] * demo_gap * frame_duration
+Z_ref = centroidZ_history[start_win]
+ratio = max(0, (Z_ref - estimated_Z) / Z_ref) if Z_ref > 0 else 0
+weight = 1 + weight_scale * (ratio ** weight_power)
+anom_idx = end_win - (win_len - 1)
+anomaly_score = HVRAE_loss_history[anom_idx] if 0 <= anom_idx < len(HVRAE_loss_history) else 0
+effective_thr = anomaly_thr / weight
+
+labeled = [
+    (start_win, "green", f"win_start={start_win}"),
+    (end_win, "cyan", f"win_end={end_win}"),
+]
+pred_frame = end_win + demo_gap
+
+plot_fall_window(
+    gt_frame=gt_hit,
+    centroidZ_history=centroidZ_history,
+    loss_histories={"Anomaly Score": (HVRAE_loss_history, "r")},
+    right_axis="anomaly",
+    gt_label="gt_start_fall",
+    plot_margin=margin,
+    labeled_detections=labeled,
+    predicted_point=(pred_frame, estimated_Z, f"predicted Z={estimated_Z:.2f}m"),
+    threshold_line=[
+        (anomaly_thr, "gray", f"anomaly_thr={anomaly_thr:.2f}"),
+        (effective_thr, "purple", f"effective_thr={effective_thr:.3f}"),
+    ],
+    title="MVP Algorithm Deep Look",
+    subtitle=(f"gap={demo_gap}, "
+              f"weight={weight:.2f} (s={weight_scale}, p={weight_power}), "
+              f"anomaly_thr={anomaly_thr:.2f}, effective_thr={effective_thr:.3f}, anomaly@win={anomaly_score:.3f}"),
+)
+
+# ----------------------------------------------------------------------------
+
+# Cell 27
 plt.figure()
 plt.ylim(0.0, 2.2)
 plt.xlabel("Time in Seconds")
@@ -2037,7 +2128,7 @@ print("------------------")
 
 # ----------------------------------------------------------------------------
 
-# Cell 26
+# Cell 28
 # --- Debug: GT falls missed by HVRAE but caught by HVRAE_SL ---
 # Run detection at fixed thresholds for both models, compute TP/FP/FN,
 # then find GT falls that HVRAE misses (FN) but HVRAE_SL catches (TP).
@@ -2111,7 +2202,7 @@ for gt_first in missed_by_hvrae_caught_by_sl:
 
 # ----------------------------------------------------------------------------
 
-# Cell 27
+# Cell 29
 # --- Debug: HVRAE false positives not present in HVRAE_SL ---
 # Re-cluster detections to get actual frame indices per cluster
 hvrae_clusters = cluster_detections(hvrae_detected)
@@ -2167,7 +2258,7 @@ for ci, cluster in enumerate(hvrae_only_fp):
 
 # ----------------------------------------------------------------------------
 
-# Cell 28
+# Cell 30
 # --- Debug: HVRAE_SL false positives not present in HVRAE ---
 hvrae_sl_only_fp = [c for c in hvrae_sl_fp_clusters if not cluster_overlaps(c, hvrae_fp_clusters)]
 
