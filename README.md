@@ -11,7 +11,7 @@ mmPredict extends the [mmFall](https://github.com/radar-lab/mmfall) project (pap
 
 ## What mmPredict adds
 
-- **`compute_metric_early_predict`** — causal, predictive evaluator using a backward-looking 10-frame window. Reports the earliest frame of each detected fall. TP matching rewards early detection: a detection counts as TP if it occurs at or before `GT + 5 frames`.
+- **`compute_metric_early_predict`** — causal, predictive evaluator using a backward-looking 10-frame window (detection fires at the *end* of the window, so the decision uses only past frames). Detections are clustered, and a cluster counts as a TP only if it fires in the pre-fall window `[GT - lower_bound, GT - prediction_gap]` (default `lower_bound=5`) — i.e. strictly *before* the fall lands, rewarding early prediction. FP counting uses a ground-truth fall-region mask, so detections that occur *during* a real fall are not penalized.
 - **Velocity-based extrapolation** (`method='velocity'`) — uses centroidZ velocity to predict where the person will be `prediction_gap` frames in the future, enabling detection before the fall completes.
 - **Weighted anomaly detection** (`weighted=True`) — lowers the effective anomaly threshold proportionally to the severity of the predicted fall, improving sensitivity to large predicted drops.
 
@@ -72,11 +72,12 @@ The original algorithm from the [base mmFall project](https://github.com/radar-l
 
 ### Early prediction: `compute_metric_early_predict` (causal)
 
-Adapts the base algorithm into a causal, predictive detector:
+Adapts the base algorithm into a causal, predictive detector. Construct it as `compute_metric_early_predict(prediction_gap, lower_bound=5)`:
 
-- **Backward-looking 10-frame window** instead of centered 20-frame window
-- Anomaly spike must occur **before** the centroidZ drop, offset by a configurable `prediction_gap`
-- TP matching is one-sided: detection must occur at or before the fall to count as TP
+- **Backward-looking 10-frame window** instead of the base's centered 20-frame window. Detection fires at the *end* of the window, so the decision only uses past frames.
+- The anomaly spike must appear in a backward buffer of size `lower_bound` ending at the start of the centroidZ window — i.e. the spike must precede the drop.
+- **TP matching is one-sided and pre-fall**: a clustered detection counts as TP only if it lands in `[GT - lower_bound, GT - prediction_gap]`, strictly before the fall (one TP per GT fall; rewards early prediction).
+- **FP filtering**: non-TP clusters that overlap a real fall region (`gt_predict_frames`, derived from `DS2_PREDICT`) are ignored rather than penalized as false alarms.
 
 Two detection methods via `method=` parameter:
 - `method='drop'`: checks if centroidZ dropped by threshold within the backward window (same logic as base, but causal)
@@ -97,6 +98,16 @@ effective_threshold = threshold / weight
 
 A larger predicted drop from the person's own starting height produces a higher weight, lowering the anomaly threshold needed to confirm the fall. Parameters `scale` and `power` control the strength and shape of this relationship.
 
+### Ground-truth preprocessing (DS2)
+
+The causal evaluator relies on three ground-truth datasets derived from the raw DS2 annotations (computed in the notebook):
+
+- **`DS2_START_FALLS`** — the precise "body hits ground" frame for each fall, refining the approximate raw annotation.
+- **`DS2_PREDICT`** — every frame where the person is on the ground (centroidZ below threshold); used as the fall-region mask (`gt_predict_frames`) for FP filtering.
+- **`DS2_PREDICT_FIRSTS`** — the first frame of each on-ground region.
+
+See [src/compute_metric_early_predict.md](src/compute_metric_early_predict.md) for how these feed the TP/FP/FN scoring.
+
 ## Results
 
 The base mmFall project achieves 98% detection out of 50 falls with just 2 false alarms using the post-hoc `compute_metric` evaluator.
@@ -106,3 +117,5 @@ The notebook includes ROC curves comparing all three models across:
 - CentroidZ threshold sweeps (fixed anomaly threshold)
 - Drop vs velocity-based detection at various prediction gaps
 - Weighted vs unweighted anomaly detection with various (power, scale) configurations
+
+In the notebook's milestone-3 demo cells, `method='drop'` is labeled **Basic-Algorithm** and weighted `method='velocity'` is labeled **MVP-Algorithm**.

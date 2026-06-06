@@ -4,9 +4,19 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-mmPredict extends the [mmFall](https://github.com/radar-lab/mmfall) project from post-hoc fall detection to early fall prediction using a 4D mmWave radar (Texas Instruments AWR1843BOOST) and a Hybrid Variational RNN AutoEncoder (HVRAE). The system is trained exclusively on normal Activities of Daily Living (ADL), then detects falls as anomalies at inference time — a semi-supervised approach requiring no fall data for training. Our contributions add causal/predictive evaluation (`compute_metric_early_predict`), velocity-based extrapolation, and weighted anomaly detection.
+mmPredict extends the [mmFall](https://github.com/radar-lab/mmfall) project from post-hoc fall detection to early fall prediction using a 4D mmWave radar (Texas Instruments AWR1843BOOST) and a Hybrid Variational RNN AutoEncoder (HVRAE). The system is trained exclusively on normal Activities of Daily Living (ADL), then detects falls as anomalies at inference time — a semi-supervised approach requiring no fall data for training. Our additions are causal/predictive evaluation (`compute_metric_early_predict`), velocity-based extrapolation, and weighted anomaly detection.
 
-The primary reference for results is the notebook `src/mmpredict.ipynb`. The base paper is at https://arxiv.org/abs/2003.02386.
+The notebook `src/mmpredict.ipynb` is the primary reference for results. The base paper is at https://arxiv.org/abs/2003.02386.
+
+## Documentation Map
+
+This file stays intentionally lean — for full detail, read these instead of duplicating their content here:
+
+- **[README.md](README.md)** — project summary, model table, datasets, and the mmPredict additions (causal evaluation, velocity extrapolation, weighted anomaly detection) with their formulas.
+- **[src/compute_metric_early_predict.md](src/compute_metric_early_predict.md)** — the causal/predictive evaluation algorithm in full: detection window, TP/FP/FN matching, weighted anomaly detection, and ground-truth preprocessing.
+- **[src/MODELS_REVIEW.md](src/MODELS_REVIEW.md)** — HVRAE vs HVRAE_SL vs RAE: architectures, loss functions, and code-level differences.
+- **[COLAB_GUIDE.md](COLAB_GUIDE.md)** — running the notebook on Google Colab (Drive mount, Keras-2 compatibility, `project_path`).
+- **[data/README.md](data/README.md)** — dataset descriptions and the ROS visualization workflow.
 
 ## Environment Setup
 
@@ -17,7 +27,7 @@ pip install -r requirements.txt
 pip install tensorflow keras    # not in requirements.txt; install manually
 ```
 
-The `venv/` uses Python 3.13. Note that `requirements.txt` only pins data/plotting dependencies (numpy, matplotlib, h5py, etc.) — TensorFlow/Keras must be installed separately.
+The `venv/` uses Python 3.13. `requirements.txt` only pins data/plotting dependencies (numpy, matplotlib, h5py, etc.) — TensorFlow/Keras must be installed separately.
 
 ## Running the Code
 
@@ -25,8 +35,6 @@ The main entry point is the Jupyter notebook:
 ```bash
 jupyter notebook src/mmpredict.ipynb
 ```
-
-`src/mmpredict.py` is a standalone script version of the same logic (same classes, same architecture).
 
 Utility scripts at the project root are run directly:
 ```bash
@@ -40,65 +48,33 @@ python data_visualizer.py --gtfile <raw.npy> --binfile <processed.npy>
 python data_analyzer.py --test <test.npy> --prediction <pred.npy> --raw <raw.npy>
 ```
 
-## Architecture Overview
+## Code Map
 
-### Data Pipeline
+All model and metric code lives in `src/mmpredict.ipynb`; `src/mmpredict.py` is a generated mirror (see Notebook Editing below). Key objects:
 
-Raw `.npy` files contain per-frame radar point arrays with 15 fields each:
-`[frame_id, point_id, target_id, centroidX/Y/Z, centroidVx/Vy/Vz, range, azimuth, elevation, Doppler, SNR, noise]`
+- **`data_preproc.load_bin()`** — raw radar `.npy` → motion patterns of shape `(N, 10, 64, 4)`. Raw frames carry 15 fields each (`frame_id, point_id, target_id, centroidX/Y/Z, centroidVx/Vy/Vz, range, azimuth, elevation, Doppler, SNR, noise`). It groups frames into overlapping 10-frame windows (1 s @ 10 fps), applies a 10° tilt-correction rotation + 1.8 m height offset to reach ground coordinates, rotates the centroid velocity too (recording `centroidVz_history`), extracts `(delta_x, delta_y, z, Doppler)` per point (x/y centroid-relative, z absolute), and oversamples each frame to exactly 64 points. With `fortrain=False` it returns `(patterns, centroidZ_his, centroidVz_his)`. Training data is cached as `data/normal_{train,test}_data.npy` (DS0, 80/20 split).
+- **`autoencoder_mdl`** — the three models (HVRAE / HVRAE_SL / RAE), all input shape `(10, 64, 4)`, Adam `lr=0.001`, 5 epochs, batch 8, no shuffle. At inference each is rebuilt via `_build_*_architecture()` then filled with `load_weights()` from `saved_model/*.h5`. Architectures and losses: see MODELS_REVIEW.md.
+- **`compute_metric`** — base post-hoc detector: centered 20-frame window, symmetric ±10-frame TP matching.
+- **`compute_metric_early_predict(prediction_gap, lower_bound=5)`** — our causal predictor. `detect_falls(..., method='drop'|'velocity', weighted=...)`, `find_tpfpfn(..., gt_predict_frames=...)`, `cal_roc_anomaly` (sweeps anomaly threshold, fixed centroidZ=0.6), `cal_roc_centroid` (sweeps centroidZ threshold, fixed anomaly=5). Full algorithm: see compute_metric_early_predict.md.
+- **`numerical_velocity()`** — finite-difference centroidZ velocity, an alternative to the radar-reported `centroidVz`.
 
-`data_preproc.load_bin()` processes raw data into motion patterns of shape `(N, 10, 64, 4)`:
-- Groups consecutive frames into overlapping 10-frame windows (1 second at 10 fps)
-- Applies a rotation matrix (10° tilt correction) + height offset (1.8 m) to transform radar coords to ground coords
-- Also rotates the centroid velocity vector to ground coordinates (no height offset) and records `centroidVz_history`
-- Extracts feature vector `(delta_x, delta_y, z, Doppler)` per point — x/y are centroid-relative, z is absolute
-- Runs `proposed_oversampling()` to normalize each frame to exactly 64 points: rescales existing points to preserve mean/variance, then pads to 64 with the mean vector
-
-When `fortrain=False`, returns `(total_processed_pattern, centroidZ_his, centroidVz_his)`.
-
-Pre-processed training data is cached as `data/normal_train_data.npy` and `data/normal_test_data.npy` (from DS0, 80/20 split).
-
-### Models (in `autoencoder_mdl`)
-
-All three models share the same input shape `(10, 64, 4)` — 10 frames, 64 points, 4 features.
-
-**HVRAE** (proposed model): VAE encoder → reparameterization sampling → SimpleRNN encoder-decoder → VAE decoder outputting `(mean, log_var)` per point. Loss = Gaussian reconstruction log-likelihood + KL divergence. Output shape: `(10, 64, 8)`.
-
-**HVRAE_SL** (baseline 1): Same as HVRAE but decoder outputs only `mean` (no `log_var`). Loss = MSE + KL divergence. Output shape: `(10, 64, 4)`.
-
-**RAE** (baseline 2): Standard recurrent autoencoder with MSE loss, no variational components. Output shape: `(10, 64, 4)`.
-
-All models use Adam (`lr=0.001`), trained for 5 epochs, batch size 8, no shuffle. Saved weights are in `saved_model/` as `.h5` files. At inference, models are rebuilt from code via `_build_*_architecture()` then weights are loaded with `model.load_weights()`.
-
-### Fall Detection Logic
-
-Inference produces a per-frame `loss_history` (anomaly score) alongside a `centroidZ_history` (body height over time).
-
-**`compute_metric`** (symmetric, post-hoc): A fall is detected when a centroid height drop ≥ 0.6 m occurs within a 20-frame (2 sec) centered window AND an anomaly spike exceeds the threshold within the same window. TP matching uses a ±10-frame symmetric window around ground truth.
-
-**`compute_metric_early_predict`** (causal, predictive): Uses a 10-frame backward-looking window. Reports the first frame index of each detected fall cluster (earliest prediction). TP matching is one-sided: a detection counts as TP if it occurs at or before `GT + 5 frames`, rewarding early detection. Provides two ROC sweep methods: `cal_roc_anomaly` (sweeps anomaly threshold, fixed centroid threshold=0.6) and `cal_roc_centroid` (sweeps centroid threshold, fixed anomaly=5).
-
-`detect_falls` supports two detection methods via `method=` parameter:
-- `method='drop'` (default): Original behavior — checks if centroidZ dropped by threshold within the backward window.
-- `method='velocity'`: Uses centroidZ velocity to estimate where the person will be `prediction_gap` frames in the future: `estimated_Z = centroidZ[end_win] + centroidVz[end_win] * prediction_gap * frame_duration`. Two velocity sources are compared: radar hardware-reported centroidVz (rotation-corrected) and a numerical derivative of centroidZ_history via `numerical_velocity()`.
-
-### Datasets
+## Datasets
 
 | Dataset | Contents | Use |
 |---|---|---|
-| DS0 | ~2h normal ADL, no falls | Training/testing |
+| DS0 | ~2h normal ADL, no falls | Training/testing (80/20) |
 | DS1 | Small mixed dataset (4 falls + other motions) | Illustration only |
 | DS2 | 50 falls + 200 normal motions, labeled | ROC evaluation |
 
-Multiple recording sessions can be merged with `combine.py` (adjusts ground truth frame indices automatically).
+DS2 also has derived ground-truth CSVs (`DS2_START_FALLS`, `DS2_PREDICT`, `DS2_PREDICT_FIRSTS`) used by the causal evaluator — see compute_metric_early_predict.md. Multiple recording sessions can be merged with `combine.py` (adjusts GT frame indices automatically). Full descriptions in [data/README.md](data/README.md).
 
 ## Known Issues
 
-- Second ROC figure in Cell 6 of the notebook has `lable=` (typo) instead of `label=` on one `plt.plot` call.
-- `data_pre.py` uses the old `from keras.losses import mse` import (removed in newer Keras) and the deprecated `lr=` optimizer keyword — this is the older script version predating the notebook's fixes.
+- `data_pre.py` (root) is the older standalone script predating the notebook's fixes: it still uses the removed `from keras.losses import mse` import and the deprecated `lr=` optimizer keyword. The notebook and `src/mmpredict.py` use the corrected `from keras.losses import mean_squared_error as mse` and `learning_rate=`.
 
 ## General Notes and Instructions
 
 ### Notebook Editing — MANDATORY
 When reading, editing, or making ANY changes to `.ipynb` files, you MUST use the `read_and_update_ipynb` skill. Do NOT use the built-in `NotebookEdit` tool or read `.ipynb` JSON directly. Always invoke the skill first. This applies to `src/mmpredict.ipynb` and any other notebook in the project.
 
+`src/mmpredict.py` is a generated mirror of the notebook (produced by the skill's `nb_to_py.py`). Treat the notebook as the source of truth — do not hand-edit `mmpredict.py`; edit the notebook via the skill, which regenerates the `.py`.
