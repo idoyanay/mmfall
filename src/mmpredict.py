@@ -1703,19 +1703,19 @@ combined_configs_08 = [
     ('MVP-Algorithm p=2,s=1.5,cz=0.8',  'velocity', True,  1.5, 2.0, 0.8, 'm'),
     ('MVP-Algorithm p=1,s=3.5,cz=0.8',  'velocity', True,  3.5, 1.0, 0.8, 'g'),
     ('MVP-Algorithm p=1.5,s=4,cz=0.8',  'velocity', True,  4.0, 1.5, 0.8, 'c'),
-    ('MVP-Algorithm p=0,s=0,cz=0.6',  'velocity', True,  0.0, 0.0, 0.8, 'b'),
+    ('MVP-Algorithm p=0,s=0,cz=0.8',  'velocity', True,  0.0, 0.0, 0.8, 'b'),
     ('Basic-Algorithm cZ=0.6',       'drop',     False, 1.0, 1.0, 0.6, 'k'),
     ('Basic-Algorithm cZ=0.4',       'drop',     False, 1.0, 1.0, 0.4, 'r'),
 ]
 combined_configs_list = [combined_configs_06, combined_configs_08]
 
 
-for combined_configs in combined_configs_list:
+for cfg_set in combined_configs_list:
   for gap in [2]:
       calculator = compute_metric_early_predict(prediction_gap=gap)
       plt.figure(figsize=(10, 6))
 
-      for cfg_name, method_arg, weighted, scale, power, cz_thr, color in combined_configs:
+      for cfg_name, method_arg, weighted, scale, power, cz_thr, color in cfg_set:
           vz_arg = centroidVz_history if method_arg == 'velocity' else None
           tpr, fpr = calculator.cal_roc_anomaly(
               HVRAE_loss_history, centroidZ_history, gt_start_falls, gt_predict_frames,
@@ -1743,7 +1743,7 @@ for combined_configs in combined_configs_list:
 calculator = compute_metric_early_predict(prediction_gap=2)
 plt.figure(figsize=(10, 6))
 
-for cfg_name, method_arg, weighted, scale, power, cz_thr, color in combined_configs:
+for cfg_name, method_arg, weighted, scale, power, cz_thr, color in combined_configs_06:
     vz_arg = centroidVz_history if method_arg == 'velocity' else None
     tpr, fpr = calculator.cal_roc_anomaly(
         HVRAE_loss_history, centroidZ_history, gt_start_falls, gt_predict_frames,
@@ -2283,3 +2283,139 @@ for ci, cluster in enumerate(hvrae_sl_only_fp):
         threshold_line=debug_threshold,
         title=f"HVRAE_SL-only FP cluster {ci} (first det at frame {rep_frame})",
     )
+
+# ----------------------------------------------------------------------------
+
+# Cell 31
+# --- Debug: per-fall TP/FN disagreement between early-predict and base metric (HVRAE) ---
+# Compare compute_metric_early_predict (causal) vs compute_metric (post-hoc), both on HVRAE.
+# Feed gt_start_falls to BOTH find_tpfpfn so TP/FN live in the same frame-value space, then find
+# GT falls where the two metrics disagree in BOTH directions. For each, print aligned anomaly
+# scores and plot a local view of centroidZ + HVRAE anomaly around the GT frame.
+debug_threshold = 0.7
+debug_centroidZ_thr = 0.6
+ep_calc = compute_metric_early_predict(prediction_gap=1, lower_bound=5)
+base_calc = compute_metric()
+
+# Detections: early-predict uses a causal 10-frame window; base uses a centered 20-frame window
+ep_detected, _ = ep_calc.detect_falls(HVRAE_loss_history, centroidZ_history, debug_threshold, debug_centroidZ_thr)
+base_detected, _ = base_calc.detect_falls(HVRAE_loss_history, centroidZ_history, debug_threshold)
+
+# TP/FP/FN against the SAME ground truth (gt_start_falls)
+ep_tp, ep_fp, ep_fn = ep_calc.find_tpfpfn(ep_detected, gt_start_falls, gt_predict_frames)
+base_tp, base_fp, base_fn = base_calc.find_tpfpfn(base_detected, gt_start_falls)
+
+print(f"early-predict: TP={len(ep_tp)}, FP={len(ep_fp)}, FN={len(ep_fn)}")
+print(f"base:          TP={len(base_tp)}, FP={len(base_fp)}, FN={len(base_fn)}")
+
+# Express both metrics' TP/FN as GT fall frame values for direct comparison.
+# early-predict: falls_tp are GT indices, falls_fn are GT frame values.
+ep_tp_frames = set(int(gt_start_falls[i]) for i in ep_tp)
+ep_fn_frames = set(int(f) for f in ep_fn)
+# base: falls_fn are the GT frame values it missed; caught = all GT frames minus missed.
+base_fn_frames = set(int(f) for f in base_fn)
+base_tp_frames = set(int(f) for f in gt_start_falls) - base_fn_frames
+
+caught_by_ep_only = sorted(base_fn_frames & ep_tp_frames)    # base misses, early-predict catches
+caught_by_base_only = sorted(ep_fn_frames & base_tp_frames)  # early-predict misses, base catches
+
+print(f"\nGT falls missed by base but caught by early-predict: {len(caught_by_ep_only)}")
+print(f"Frame indices: {caught_by_ep_only}")
+print(f"GT falls missed by early-predict but caught by base: {len(caught_by_base_only)}")
+print(f"Frame indices: {caught_by_base_only}")
+
+win_len = 10
+for direction, gt_frames in [("missed by base, caught by early-predict", caught_by_ep_only),
+                             ("missed by early-predict, caught by base", caught_by_base_only)]:
+    for gt_first in gt_frames:
+        # Print debug info
+        z_at_gt = centroidZ_history[gt_first]
+        win_start = max(0, gt_first - 9)
+        z_drop = centroidZ_history[win_start] - centroidZ_history[gt_first]
+        print(f"\n--- GT fall at frame {gt_first} ({direction}) ---")
+        print(f"  centroidZ at gt_first: {z_at_gt:.3f}")
+        print(f"  centroidZ drop (10-frame window): {z_drop:.3f}")
+
+        # Aligned anomaly: for frame i, the causal anomaly is loss_history[i - (win_len-1)]
+        anom_lo = max(0, gt_first - 15 - (win_len - 1))
+        anom_hi = min(len(HVRAE_loss_history), gt_first + 16 - (win_len - 1))
+        frame_lo = anom_lo + (win_len - 1)
+        frame_hi = anom_hi + (win_len - 1)
+        frames_range = list(range(frame_lo, frame_hi))
+        # Build pointer line: spaces for each entry, arrow under gt_first
+        pointer_parts = []
+        for idx, f_idx in enumerate(frames_range):
+            entry_str = f'{HVRAE_loss_history[anom_lo + idx]:.2f}'
+            if f_idx == gt_first:
+                pointer_parts.append('^GT'.center(len(entry_str) + 4))
+            else:
+                pointer_parts.append(' ' * (len(entry_str) + 4))
+        pointer_line = ''.join(pointer_parts)
+        print(f"  HVRAE anomaly (aligned, frames {frame_lo}-{frame_hi-1}): {[f'{v:.2f}' for v in HVRAE_loss_history[anom_lo:anom_hi]]}")
+        print(f"  frame indices:                          {frames_range}")
+        print(f"                                          {pointer_line}")
+
+        # Plot local view (single HVRAE anomaly trace)
+        plot_fall_window(
+            gt_frame=gt_first,
+            centroidZ_history=centroidZ_history,
+            loss_histories={"HVRAE (aligned)": (HVRAE_loss_history, "r")},
+            gt_label="GT first",
+            threshold_line=debug_threshold,
+            title=f"GT fall at frame {gt_first}: {direction}",
+        )
+
+# ----------------------------------------------------------------------------
+
+# Cell 32
+# --- Debug: false-positive disagreement between early-predict and base metric (HVRAE) ---
+# early-predict FP are cluster indices into its own clustering; base FP are detection indices into
+# base_detected. Normalize both to lists of frame-index lists, then use cluster_overlaps to find
+# FPs unique to each metric (both directions). Reuses ep_detected / base_detected / FP lists from
+# the previous cell.
+ep_clusters = cluster_detections(ep_detected)
+ep_fp_clusters = [ep_clusters[i] for i in ep_fp]
+base_fp_frames = [base_detected[i] for i in base_fp]
+base_fp_clusters = [[f] for f in base_fp_frames]
+
+# FPs raised by one metric but not overlapping any FP of the other
+ep_only_fp = [c for c in ep_fp_clusters if not cluster_overlaps(c, base_fp_clusters)]
+base_only_fp = [c for c in base_fp_clusters if not cluster_overlaps(c, ep_fp_clusters)]
+
+print(f"early-predict FP clusters: {len(ep_fp_clusters)}")
+print(f"base FP detections:        {len(base_fp_clusters)}")
+print(f"early-predict-only FP (not in base): {len(ep_only_fp)}")
+print(f"base-only FP (not in early-predict): {len(base_only_fp)}")
+
+win_len = 10
+for direction, fp_clusters in [("early-predict-only", ep_only_fp), ("base-only", base_only_fp)]:
+    for ci, cluster in enumerate(fp_clusters):
+        rep_frame = cluster[0]  # first detection in cluster
+        print(f"\n--- {direction} FP cluster {ci}, detections at frames {cluster} ---")
+        print(f"  centroidZ at first det: {centroidZ_history[rep_frame]:.3f}")
+
+        # Aligned anomaly prints: for frame i, anomaly = loss_history[i - (win_len-1)]
+        print_lo = max(0, rep_frame - 15 - (win_len - 1))
+        print_hi = min(len(HVRAE_loss_history), rep_frame + 16 - (win_len - 1))
+        print_frame_lo = print_lo + (win_len - 1)
+        print_frame_hi = print_hi + (win_len - 1)
+        frames_range = list(range(print_frame_lo, print_frame_hi))
+        pointer_parts = []
+        for f_idx in frames_range:
+            if f_idx == rep_frame:
+                pointer_parts.append(' ^DET '.center(8))
+            else:
+                pointer_parts.append(' ' * 8)
+        print(f"  HVRAE anomaly (aligned, frames {print_frame_lo}-{print_frame_hi-1}): {[f'{v:.2f}' for v in HVRAE_loss_history[print_lo:print_hi]]}")
+        print(f"  frame indices: {frames_range}")
+        print(f"                 {''.join(pointer_parts)}")
+
+        # Plot
+        plot_fall_window(
+            gt_frame=rep_frame,
+            centroidZ_history=centroidZ_history,
+            loss_histories={"HVRAE (aligned)": (HVRAE_loss_history, "r")},
+            gt_label="first det",
+            threshold_line=debug_threshold,
+            title=f"{direction} FP cluster {ci} (first det at frame {rep_frame})",
+        )
