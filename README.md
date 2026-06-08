@@ -1,6 +1,6 @@
 # mmPredict — Early Fall Prediction using 4D MmWave Radar
 
-mmPredict extends the [mmFall](https://github.com/radar-lab/mmfall) project (paper: [arXiv:2003.02386](https://arxiv.org/abs/2003.02386)) from post-hoc fall **detection** to early fall **prediction**. The base project detects falls after they happen using a centered-window algorithm; mmPredict predicts falls before they complete using velocity-based extrapolation and causal anomaly detection.
+mmPredict extends the [mmFall](https://github.com/radar-lab/mmfall) project (paper: [arXiv:2003.02386](https://arxiv.org/abs/2003.02386)) from post-hoc fall **detection** to early fall **prediction**. The base project detects falls after they happen using a centered-window algorithm; mmPredict predicts falls before they complete using velocity- and acceleration-based extrapolation and causal anomaly detection.
 
 ## What mmFall provides (base project)
 
@@ -14,6 +14,7 @@ mmPredict extends the [mmFall](https://github.com/radar-lab/mmfall) project (pap
 - **`compute_metric_early_predict`** — causal, predictive evaluator using a backward-looking 10-frame window (detection fires at the *end* of the window, so the decision uses only past frames). Detections are clustered, and a cluster counts as a TP only if it fires in the pre-fall window `[GT - lower_bound, GT - prediction_gap]` (default `lower_bound=5`) — i.e. strictly *before* the fall lands, rewarding early prediction. FP counting uses a ground-truth fall-region mask, so detections that occur *during* a real fall are not penalized.
 - **Velocity-based extrapolation** (`method='velocity'`) — uses centroidZ velocity to predict where the person will be `prediction_gap` frames in the future, enabling detection before the fall completes.
 - **Weighted anomaly detection** (`weighted=True`) — lowers the effective anomaly threshold proportionally to the severity of the predicted fall, improving sensitivity to large predicted drops.
+- **Acceleration-based prediction** (`method='accel'`) — second-order (constant-acceleration) extrapolation of centroidZ plus an acceleration gate, for earlier detection and fewer false alarms from controlled descents. See [src/acceleration_method.md](src/acceleration_method.md).
 
 See [src/compute_metric_early_predict.md](src/compute_metric_early_predict.md) for the full algorithm description.
 
@@ -79,11 +80,12 @@ Adapts the base algorithm into a causal, predictive detector. Construct it as `c
 - **TP matching is one-sided and pre-fall**: a clustered detection counts as TP only if it lands in `[GT - lower_bound, GT - prediction_gap]`, strictly before the fall (one TP per GT fall; rewards early prediction).
 - **FP filtering**: non-TP clusters that overlap a real fall region (`gt_predict_frames`, derived from `DS2_PREDICT`) are ignored rather than penalized as false alarms.
 
-Two detection methods via `method=` parameter:
+Three detection methods via `method=` parameter:
 - `method='drop'`: checks if centroidZ dropped by threshold within the backward window (same logic as base, but causal)
 - `method='velocity'`: uses centroidZ velocity to **predict** where the person will be `prediction_gap` frames in the future, enabling earlier detection by extrapolating current downward motion
+- `method='accel'`: second-order (constant-acceleration) extrapolation — adds a `½·Az·t²` term so the predicted drop anticipates growing downward velocity (earlier detection), plus an optional acceleration gate (`accel_thr`) that requires fall-like downward acceleration near the decision frame (rejects controlled descents). With `Az ≡ 0` it reduces exactly to `method='velocity'`. See [src/acceleration_method.md](src/acceleration_method.md).
 
-### Weighted anomaly detection (`method='velocity'` only)
+### Weighted anomaly detection (`method='velocity'` and `method='accel'`)
 
 When `weighted=True`, the effective anomaly threshold is lowered proportionally to the severity of the predicted fall:
 
@@ -96,7 +98,7 @@ weight = 1 + scale * ratio^power
 effective_threshold = threshold / weight
 ```
 
-A larger predicted drop from the person's own starting height produces a higher weight, lowering the anomaly threshold needed to confirm the fall. Parameters `scale` and `power` control the strength and shape of this relationship.
+A larger predicted drop from the person's own starting height produces a higher weight, lowering the anomaly threshold needed to confirm the fall. Parameters `scale` and `power` control the strength and shape of this relationship. `method='accel'` reuses this same drop-ratio weighting (an acceleration-aware severity term is left as future work).
 
 ### Ground-truth preprocessing (DS2)
 
@@ -117,5 +119,6 @@ The notebook includes ROC curves comparing all three models across:
 - CentroidZ threshold sweeps (fixed anomaly threshold)
 - Drop vs velocity-based detection at various prediction gaps
 - Weighted vs unweighted anomaly detection with various (power, scale) configurations
+- Acceleration-based detection (second-order extrapolation + gate) vs weighted-velocity, with per-fall TP/FN and false-positive disagreement analysis
 
 In the notebook's milestone-3 demo cells, `method='drop'` is labeled **Basic-Algorithm** and weighted `method='velocity'` is labeled **MVP-Algorithm**.

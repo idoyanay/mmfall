@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-mmPredict extends the [mmFall](https://github.com/radar-lab/mmfall) project from post-hoc fall detection to early fall prediction using a 4D mmWave radar (Texas Instruments AWR1843BOOST) and a Hybrid Variational RNN AutoEncoder (HVRAE). The system is trained exclusively on normal Activities of Daily Living (ADL), then detects falls as anomalies at inference time — a semi-supervised approach requiring no fall data for training. Our additions are causal/predictive evaluation (`compute_metric_early_predict`), velocity-based extrapolation, and weighted anomaly detection.
+mmPredict extends the [mmFall](https://github.com/radar-lab/mmfall) project from post-hoc fall detection to early fall prediction using a 4D mmWave radar (Texas Instruments AWR1843BOOST) and a Hybrid Variational RNN AutoEncoder (HVRAE). The system is trained exclusively on normal Activities of Daily Living (ADL), then detects falls as anomalies at inference time — a semi-supervised approach requiring no fall data for training. Our additions are causal/predictive evaluation (`compute_metric_early_predict`), velocity-based extrapolation, weighted anomaly detection, and acceleration-based prediction (second-order extrapolation + an acceleration gate).
 
 The notebook `src/mmpredict.ipynb` is the primary reference for results. The base paper is at https://arxiv.org/abs/2003.02386.
 
@@ -14,6 +14,7 @@ This file stays intentionally lean — for full detail, read these instead of du
 
 - **[README.md](README.md)** — project summary, model table, datasets, and the mmPredict additions (causal evaluation, velocity extrapolation, weighted anomaly detection) with their formulas.
 - **[src/compute_metric_early_predict.md](src/compute_metric_early_predict.md)** — the causal/predictive evaluation algorithm in full: detection window, TP/FP/FN matching, weighted anomaly detection, and ground-truth preprocessing.
+- **[src/acceleration_method.md](src/acceleration_method.md)** — the acceleration-based detector (`method='accel'`): motivation, second-order extrapolation, the acceleration gate, and the causal quadratic `Az` estimator.
 - **[src/MODELS_REVIEW.md](src/MODELS_REVIEW.md)** — HVRAE vs HVRAE_SL vs RAE: architectures, loss functions, and code-level differences.
 - **[COLAB_GUIDE.md](COLAB_GUIDE.md)** — running the notebook on Google Colab (Drive mount, Keras-2 compatibility, `project_path`).
 - **[data/README.md](data/README.md)** — dataset descriptions and the ROS visualization workflow.
@@ -55,8 +56,9 @@ All model and metric code lives in `src/mmpredict.ipynb`; `src/mmpredict.py` is 
 - **`data_preproc.load_bin()`** — raw radar `.npy` → motion patterns of shape `(N, 10, 64, 4)`. Raw frames carry 15 fields each (`frame_id, point_id, target_id, centroidX/Y/Z, centroidVx/Vy/Vz, range, azimuth, elevation, Doppler, SNR, noise`). It groups frames into overlapping 10-frame windows (1 s @ 10 fps), applies a 10° tilt-correction rotation + 1.8 m height offset to reach ground coordinates, rotates the centroid velocity too (recording `centroidVz_history`), extracts `(delta_x, delta_y, z, Doppler)` per point (x/y centroid-relative, z absolute), and oversamples each frame to exactly 64 points. With `fortrain=False` it returns `(patterns, centroidZ_his, centroidVz_his)`. Training data is cached as `data/normal_{train,test}_data.npy` (DS0, 80/20 split).
 - **`autoencoder_mdl`** — the three models (HVRAE / HVRAE_SL / RAE), all input shape `(10, 64, 4)`, Adam `lr=0.001`, 5 epochs, batch 8, no shuffle. At inference each is rebuilt via `_build_*_architecture()` then filled with `load_weights()` from `saved_model/*.h5`. Architectures and losses: see MODELS_REVIEW.md.
 - **`compute_metric`** — base post-hoc detector: centered 20-frame window, symmetric ±10-frame TP matching.
-- **`compute_metric_early_predict(prediction_gap, lower_bound=5)`** — our causal predictor. `detect_falls(..., method='drop'|'velocity', weighted=...)`, `find_tpfpfn(..., gt_predict_frames=...)`, `cal_roc_anomaly` (sweeps anomaly threshold, fixed centroidZ=0.6), `cal_roc_centroid` (sweeps centroidZ threshold, fixed anomaly=5). Full algorithm: see compute_metric_early_predict.md.
+- **`compute_metric_early_predict(prediction_gap, lower_bound=5)`** — our causal predictor. `detect_falls(..., method='drop'|'velocity'|'accel', weighted=..., centroidAz_history=..., accel_thr=..., g_clamp=9.8)`, `find_tpfpfn(..., gt_predict_frames=...)`, `cal_roc_anomaly` (sweeps anomaly threshold, fixed centroidZ=0.6), `cal_roc_centroid` (sweeps centroidZ threshold, fixed anomaly=5). `method='accel'` adds second-order (constant-acceleration) extrapolation plus a recent-window acceleration gate — see acceleration_method.md. Base causal algorithm: see compute_metric_early_predict.md.
 - **`numerical_velocity()`** — finite-difference centroidZ velocity, an alternative to the radar-reported `centroidVz`.
+- **`quadratic_acceleration(centroidZ_history, win=5)`** — causal centroidZ acceleration (`Az`, m/s²) via a backward local quadratic fit; feeds `method='accel'`.
 
 ## Datasets
 
