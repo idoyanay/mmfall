@@ -839,7 +839,7 @@ class compute_metric_early_predict:
         self.prediction_gap = prediction_gap
         self.lower_bound = lower_bound
 
-    def detect_falls(self, loss_history, centroidZ_history, threshold, centroidZ_thr=0.6, method='drop', centroidVz_history=None, centroidAz_history=None, frame_duration=0.1, weighted=False, weight_scale=1.0, weight_power=1.0, accel_thr=None, g_clamp=9.8):
+    def detect_falls(self, loss_history, centroidZ_history, threshold, centroidZ_thr=0.6, method='drop', centroidVz_history=None, centroidAz_history=None, frame_duration=0.1, weighted=False, weight_scale=1.0, weight_power=1.0, accel_thr=None, g_clamp=9.8, accel_prev_buffer=5, accel_guard_thr=2.0):
         assert len(loss_history) == len(centroidZ_history), "ERROR: The length of loss history is different than the length of centroidZ history!"
         seq_len                 = len(loss_history)
         win_len                 = 10
@@ -875,6 +875,18 @@ class compute_metric_early_predict:
                     gate_ok = True
                 if drop_ok and gate_ok:
                     detected_falls_idx.append((int(end_win), int(start_win)))
+            elif method == 'accel_guard_vel':
+                assert centroidVz_history is not None and centroidAz_history is not None, \
+                    "centroidVz_history and centroidAz_history required for method='accel_guard_vel'"
+                # velocity (1st-order) extrapolation -- identical to method='velocity'
+                estimated_Z = centroidZ_history[end_win] + centroidVz_history[end_win] * self.prediction_gap * frame_duration
+                drop_ok = centroidZ_history[start_win] - estimated_Z >= centroidZ_dropthres
+                # guard-rail: a fall-like downward Az (< -accel_guard_thr) must appear in the last
+                # accel_prev_buffer frames (including the decision frame end_win)
+                guard_lo = max(0, end_win - accel_prev_buffer + 1)
+                guard_ok = any(centroidAz_history[j] < -accel_guard_thr for j in range(guard_lo, end_win + 1))
+                if drop_ok and guard_ok:
+                    detected_falls_idx.append((int(end_win), int(start_win)))
             i += 1
 
 
@@ -891,7 +903,7 @@ class compute_metric_early_predict:
             detection_window_start = max(0, det - (win_len - 1) - detection_window_early_buffer)
             detection_window_end = det - (win_len - 1)
 
-            if weighted and method in ('velocity', 'accel') and det_start_win is not None:
+            if weighted and method in ('velocity', 'accel', 'accel_guard_vel') and det_start_win is not None:
                 # Weighted anomaly check: lower effective threshold for larger drops
                 Z_ref = centroidZ_history[det_start_win]
                 passed = False
@@ -968,21 +980,21 @@ class compute_metric_early_predict:
 
         return falls_tp, falls_fp, falls_fn
 
-    def cal_roc_anomaly(self, loss_history, centroidZ_history, gt_start_falls, gt_predict_frames=None, method='drop', centroidVz_history=None, centroidAz_history=None, frame_duration=0.1, centroidZ_thr=0.6, weighted=False, weight_scale=1.0, weight_power=1.0, accel_thr=None, g_clamp=9.8):
+    def cal_roc_anomaly(self, loss_history, centroidZ_history, gt_start_falls, gt_predict_frames=None, method='drop', centroidVz_history=None, centroidAz_history=None, frame_duration=0.1, centroidZ_thr=0.6, weighted=False, weight_scale=1.0, weight_power=1.0, accel_thr=None, g_clamp=9.8, accel_prev_buffer=5, accel_guard_thr=2.0):
         n_gt_falls = len(gt_start_falls)
         tpr, fpr = [], []
         for threshold in np.arange(0.0, 10.0, 0.1):
-            detected_falls_idx, _ = self.detect_falls(loss_history, centroidZ_history, threshold, centroidZ_thr, method=method, centroidVz_history=centroidVz_history, centroidAz_history=centroidAz_history, frame_duration=frame_duration, weighted=weighted, weight_scale=weight_scale, weight_power=weight_power, accel_thr=accel_thr, g_clamp=g_clamp)
+            detected_falls_idx, _ = self.detect_falls(loss_history, centroidZ_history, threshold, centroidZ_thr, method=method, centroidVz_history=centroidVz_history, centroidAz_history=centroidAz_history, frame_duration=frame_duration, weighted=weighted, weight_scale=weight_scale, weight_power=weight_power, accel_thr=accel_thr, g_clamp=g_clamp, accel_prev_buffer=accel_prev_buffer, accel_guard_thr=accel_guard_thr)
             falls_tp, falls_fp, falls_fn = self.find_tpfpfn(detected_falls_idx, gt_start_falls, gt_predict_frames)
             tpr.append(len(falls_tp) / n_gt_falls)
             fpr.append(len(falls_fp))
         return tpr, fpr
 
-    def cal_roc_centroid(self, loss_history, centroidZ_history, gt_start_falls, gt_predict_frames=None, method='drop', centroidVz_history=None, centroidAz_history=None, frame_duration=0.1, anomaly_thr=5, weighted=False, weight_scale=1.0, weight_power=1.0, accel_thr=None, g_clamp=9.8):
+    def cal_roc_centroid(self, loss_history, centroidZ_history, gt_start_falls, gt_predict_frames=None, method='drop', centroidVz_history=None, centroidAz_history=None, frame_duration=0.1, anomaly_thr=5, weighted=False, weight_scale=1.0, weight_power=1.0, accel_thr=None, g_clamp=9.8, accel_prev_buffer=5, accel_guard_thr=2.0):
         n_gt_falls = len(gt_start_falls)
         tpr, fpr = [], []
         for centroid_thr in np.arange(0.0, 1.5, 0.02):
-            detected_falls_idx, _ = self.detect_falls(loss_history, centroidZ_history, anomaly_thr, centroid_thr, method=method, centroidVz_history=centroidVz_history, centroidAz_history=centroidAz_history, frame_duration=frame_duration, weighted=weighted, weight_scale=weight_scale, weight_power=weight_power, accel_thr=accel_thr, g_clamp=g_clamp)
+            detected_falls_idx, _ = self.detect_falls(loss_history, centroidZ_history, anomaly_thr, centroid_thr, method=method, centroidVz_history=centroidVz_history, centroidAz_history=centroidAz_history, frame_duration=frame_duration, weighted=weighted, weight_scale=weight_scale, weight_power=weight_power, accel_thr=accel_thr, g_clamp=g_clamp, accel_prev_buffer=accel_prev_buffer, accel_guard_thr=accel_guard_thr)
 
             falls_tp, falls_fp, falls_fn = self.find_tpfpfn(detected_falls_idx, gt_start_falls, gt_predict_frames)
             tpr.append(len(falls_tp) / n_gt_falls)
@@ -2373,6 +2385,7 @@ F_CZ_GRID = [0.4, 0.5, 0.6, 0.7, 0.8]
 F_SCALE_GRID = [1.0, 1.5, 3.5]
 F_POWER_GRID = [1.0, 2.0]
 F_ACCEL_GRID = [None, 2.0, 4.0, 6.0]
+F_GUARD_GRID = [1.0, 2.0, 3.0]
 
 
 def fbeta(tp, fp, fn, beta):
@@ -2392,12 +2405,16 @@ def run_config(loss_history, cfg, az_history=None):
     az_history overrides the acceleration source for method='accel' (default: global centroidAz_history)."""
     m = cfg['method']
     kwargs = dict(method=m, centroidZ_thr=cfg['centroidZ_thr'])
-    if m in ('velocity', 'accel'):
+    if m in ('velocity', 'accel', 'accel_guard_vel'):
         kwargs.update(centroidVz_history=centroidVz_history, weighted=True,
                       weight_scale=cfg['scale'], weight_power=cfg['power'])
-    if m == 'accel':
+    if m in ('accel', 'accel_guard_vel'):
         az = az_history if az_history is not None else centroidAz_history
-        kwargs.update(centroidAz_history=az, accel_thr=cfg['accel_thr'])
+        if m == 'accel':
+            kwargs.update(centroidAz_history=az, accel_thr=cfg['accel_thr'])
+        else:
+            kwargs.update(centroidAz_history=az, accel_guard_thr=cfg['accel_guard_thr'],
+                          accel_prev_buffer=cfg['accel_prev_buffer'])
     dets, _ = calc.detect_falls(loss_history, centroidZ_history, cfg['anomaly_thr'], **kwargs)
     tp, fp, fn = calc.find_tpfpfn(dets, gt_start_falls, gt_predict_frames)
     return dets, tp, fp, fn
@@ -2415,11 +2432,16 @@ def _config_grid(method):
                         if method == 'velocity':
                             grid.append({'method': 'velocity', 'anomaly_thr': float(a),
                                          'centroidZ_thr': float(cz), 'scale': s, 'power': p})
-                        else:
+                        elif method == 'accel':
                             for at in F_ACCEL_GRID:
                                 grid.append({'method': 'accel', 'anomaly_thr': float(a),
                                              'centroidZ_thr': float(cz), 'scale': s, 'power': p,
                                              'accel_thr': at})
+                        elif method == 'accel_guard_vel':
+                            for gthr in F_GUARD_GRID:
+                                grid.append({'method': 'accel_guard_vel', 'anomaly_thr': float(a),
+                                             'centroidZ_thr': float(cz), 'scale': s, 'power': p,
+                                             'accel_guard_thr': gthr, 'accel_prev_buffer': 5})
     return grid
 
 
@@ -2439,20 +2461,24 @@ def select_top_configs(method, loss_history, az_history=None, k=3):
 def cfg_label(cfg):
     """Short label (see legend). e.g. a=0.20,cz=0.50,s=1.0,p=1.0,at=2.0"""
     s = f"a={cfg['anomaly_thr']:.2f},cz={cfg['centroidZ_thr']:.2f}"
-    if cfg['method'] in ('velocity', 'accel'):
+    if cfg['method'] in ('velocity', 'accel', 'accel_guard_vel'):
         s += f",s={cfg['scale']},p={cfg['power']}"
     if cfg['method'] == 'accel':
         s += f",at={cfg['accel_thr']}"
+    if cfg['method'] == 'accel_guard_vel':
+        s += f",g={cfg['accel_guard_thr']},buf={cfg['accel_prev_buffer']}"
     return s
 
 
 def cfg_full_label(cfg):
     """Full-name label for the print-before-plot blocks."""
     parts = [f"anomaly_thr={cfg['anomaly_thr']:.2f}", f"centroidZ_thr={cfg['centroidZ_thr']:.2f}"]
-    if cfg['method'] in ('velocity', 'accel'):
+    if cfg['method'] in ('velocity', 'accel', 'accel_guard_vel'):
         parts += [f"scale={cfg['scale']}", f"power={cfg['power']}"]
     if cfg['method'] == 'accel':
         parts += [f"accel_thr={cfg['accel_thr']}"]
+    if cfg['method'] == 'accel_guard_vel':
+        parts += [f"accel_guard_thr={cfg['accel_guard_thr']}", f"accel_prev_buffer={cfg['accel_prev_buffer']}"]
     return ", ".join(parts)
 
 
@@ -2507,7 +2533,7 @@ def plot_compare_fall(center_frame, end_win, specs, fk, gt_label, title, save_pa
             ph = predicted_height(cfg, end_win, az)
             if ph is not None:
                 pred_pts.append((ph[0], ph[1], f"{sp['label']} predicted Z={ph[1]:.2f}m"))
-        if cfg['method'] == 'accel':
+        if cfg['method'] in ('accel', 'accel_guard_vel'):
             accel_traces[f"{sp['label']} Az"] = ((az if az is not None else centroidAz_history), color)
     win_lines = [(start_win, "gray", "win start"), (end_win, "dimgray", "win end")]
     plot_fall_window(gt_frame=center_frame, centroidZ_history=centroidZ_history,
@@ -2593,7 +2619,7 @@ def print_top3(method, top_configs=None):
 
 # ---- Legend (printed once) ----
 print("=" * 78)
-print("LEGEND  config fields:  a=anomaly_thr  cz=centroidZ_thr  s=scale  p=power  at=accel_thr")
+print("LEGEND  config fields:  a=anomaly_thr  cz=centroidZ_thr  s=scale  p=power  at=accel_thr  g=accel_guard_thr  buf=accel_prev_buffer")
 print("        metrics:        TP=falls caught   FP=false-alarm clusters   FN=falls missed")
 print("        F1/F2:          F-beta (precision=TP/(TP+FP), recall=TP/(TP+FN); F2 weights recall)")
 print("        comparison:     each method's top-1 config (by F1, then by F2) is compared head-to-head")
@@ -2871,3 +2897,31 @@ for gap in GAPS:
     calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
     print(f"\n################  GAP = {gap}  ################")
     report_fp(config_results_av[gap], 'accel', centroidAz_history, 'magenta', 'velocity', None, 'green')
+
+
+# ----------------------------------------------------------------------------
+
+# Cell 39
+# --- Cell 39 (G): accel_guard_vel <-> velocity comparison (top-1 x top-1 per F; gap in [2,3,4], HVRAE) ---
+# accel_guard_vel = the velocity (1st-order) detector + an acceleration guard-rail: a candidate is kept
+# only if some frame in the last accel_prev_buffer frames (incl. the decision frame) had Az < -accel_guard_thr
+# (defaults buf=5, thr=2.0). The guard is a veto meant to drop velocity's false-alarm clusters from
+# steady/controlled descents while keeping the same true falls -> higher precision/F1 at equal recall.
+# Reuses TOP_CONFIGS_BY_GAP['velocity'] (cell 31), centroidAz_history (cell 33), and the cell-31 toolkit.
+config_results_gv = {}       # gap -> accel_guard_vel <-> velocity results
+for gap in GAPS:
+    prediction_gap = gap
+    calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+    print(f"\n################  GAP = {gap}  ################")
+    print("Selecting top-3 accel_guard_vel configs by F1/F2...")
+    TOP_CONFIGS_BY_GAP[gap]['accel_guard_vel'] = select_top_configs(
+        'accel_guard_vel', HVRAE_loss_history, az_history=centroidAz_history)
+    print_top3('accel_guard_vel', TOP_CONFIGS_BY_GAP[gap]['accel_guard_vel'])
+    print_top3('velocity', TOP_CONFIGS_BY_GAP[gap]['velocity'])
+    config_results_gv[gap] = compare_pair(
+        'accel_guard_vel', TOP_CONFIGS_BY_GAP[gap]['accel_guard_vel'], centroidAz_history,
+        'velocity', TOP_CONFIGS_BY_GAP[gap]['velocity'], None)
+    report_tpfn(config_results_gv[gap], 'accel_guard_vel', centroidAz_history, 'purple',
+                'velocity', None, 'green')
+    report_fp(config_results_gv[gap], 'accel_guard_vel', centroidAz_history, 'purple',
+              'velocity', None, 'green')

@@ -80,10 +80,11 @@ Adapts the base algorithm into a causal, predictive detector. Construct it as `c
 - **TP matching is one-sided and pre-fall**: a clustered detection counts as TP only if it lands in `[GT - lower_bound, GT - prediction_gap]`, strictly before the fall (one TP per GT fall; rewards early prediction).
 - **FP filtering**: non-TP clusters that overlap a real fall region (`gt_predict_frames`, derived from `DS2_PREDICT`) are ignored rather than penalized as false alarms.
 
-Three detection methods via `method=` parameter:
+Four detection methods via `method=` parameter:
 - `method='drop'`: checks if centroidZ dropped by threshold within the backward window (same logic as base, but causal)
 - `method='velocity'`: uses centroidZ velocity to **predict** where the person will be `prediction_gap` frames in the future, enabling earlier detection by extrapolating current downward motion
 - `method='accel'`: second-order (constant-acceleration) extrapolation — adds a `½·Az·t²` term so the predicted drop anticipates growing downward velocity (earlier detection), plus an optional acceleration gate (`accel_thr`) that requires fall-like downward acceleration near the decision frame (rejects controlled descents). With `Az ≡ 0` it reduces exactly to `method='velocity'`. See [src/acceleration_method.md](src/acceleration_method.md).
+- `method='accel_guard_vel'`: the velocity (1st-order) detector **plus an acceleration guard-rail** — a candidate is kept only if some frame in the last `accel_prev_buffer` frames (default 5) had `Az < -accel_guard_thr` (default 2.0). A pure veto to cut false alarms from steady/controlled descents while keeping the same true falls. Use this instead of `accel` when the 2nd-order term doesn't help (steady decline at gap 2–3). See [src/acceleration_method.md](src/acceleration_method.md).
 
 ### Weighted anomaly detection (`method='velocity'` and `method='accel'`)
 

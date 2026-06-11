@@ -71,6 +71,26 @@ lets `centroidZ_thr` be loosened for earlier triggering without an FP blow-up. T
 with current dynamics rather than stale pre-fall frames. Setting `accel_thr=None` disables the
 gate (uses #1 only).
 
+### Guard-rail variant (`method='accel_guard_vel'`)
+
+In practice the 2nd-order term (#1) adds little at `prediction_gap` = 2–3: the centroid decline
+during a fall is fairly steady, so `½·Az·t²` barely moves the predicted drop. The guard-rail keeps
+the **velocity (1st-order) detector unchanged** and uses acceleration only as a **veto**:
+
+```
+estimated_Z = Z[end_win] + Vz[end_win]·t            # identical to method='velocity'
+drop_ok     = (Z[start_win] − estimated_Z) ≥ centroidZ_thr
+guard_ok    = any( Az[j] < −accel_guard_thr  for j in [end_win − accel_prev_buffer + 1 .. end_win] )
+```
+
+A candidate is kept only when `drop_ok AND guard_ok`. The guard window is the last
+`accel_prev_buffer` frames **including** the decision frame (default `accel_prev_buffer = 5`); the
+threshold is a tunable `accel_guard_thr` (default `2.0`, i.e. `Az < −2`). The intent is to drop the
+velocity detector's false-alarm clusters from steady/controlled descents (whose acceleration never
+goes sharply negative) while keeping the same true falls — higher precision/F1 at equal recall.
+Nesting: if the guard passes at every frame it is identical to `velocity`; if it never passes it
+emits nothing.
+
 ---
 
 ## Estimating acceleration: causal quadratic fit
@@ -100,29 +120,34 @@ no noise-model tuning.
 - **`compute_metric_early_predict.detect_falls(...)`** — new `method='accel'` branch and new
   parameters `centroidAz_history`, `accel_thr=None`, `g_clamp=9.8`. The existing `'drop'` /
   `'velocity'` paths are untouched, so all prior callers are unaffected.
+- **`detect_falls(..., method='accel_guard_vel', accel_prev_buffer=5, accel_guard_thr=2.0)`** — the
+  guard-rail variant: velocity 1st-order extrapolation **plus** the `Az < −accel_guard_thr` veto over
+  the last `accel_prev_buffer` frames. Weighted exactly like `velocity`.
 - **Weighted anomaly** — the existing weighted-threshold branch now applies to
-  `method in ('velocity', 'accel')`, reusing the *same* drop-ratio weight, so `accel` is
-  weighted exactly like `velocity`. (An acceleration-aware *severity* term in the weight is
-  intentionally deferred — see below.)
+  `method in ('velocity', 'accel', 'accel_guard_vel')`, reusing the *same* drop-ratio weight. (An
+  acceleration-aware *severity* term in the weight is intentionally deferred — see below.)
 - **`cal_roc_anomaly` / `cal_roc_centroid`** — forward `centroidAz_history`, `accel_thr`,
-  `g_clamp` to `detect_falls`.
+  `g_clamp`, `accel_prev_buffer`, `accel_guard_thr` to `detect_falls`.
 
 ### Parameters
 
 | Param | Meaning | Default |
 |---|---|---|
-| `centroidAz_history` | per-frame `Az` (m/s²) from `quadratic_acceleration` | required for `accel` |
-| `accel_thr` | gate threshold; `min Az` in the recent window must be ≤ `−accel_thr` | `None` (gate off) |
+| `centroidAz_history` | per-frame `Az` (m/s²) from `quadratic_acceleration` | required for `accel`/`accel_guard_vel` |
+| `accel_thr` | `accel` gate threshold; `min Az` in the recent window must be ≤ `−accel_thr` | `None` (gate off) |
 | `g_clamp` | clamp on `|Az|` used in the extrapolation (free-fall bound) | `9.8` |
+| `accel_prev_buffer` | `accel_guard_vel` guard window length (frames, incl. `end_win`) | `5` |
+| `accel_guard_thr` | `accel_guard_vel` veto threshold; some frame in the window must have `Az < −accel_guard_thr` | `2.0` |
 | `win` | quadratic-fit window length (in `quadratic_acceleration`) | `5` (notebook uses `10`) |
 
 ---
 
 ## Evaluation (notebook cells)
 
-Comparisons use **F-score-based config selection**. For each method (`drop`, `velocity`, `accel`) we
-sweep its config grid — `drop`: {`anomaly_thr`, `centroidZ_thr`}; `velocity`: + {`scale`, `power`};
-`accel`: + {`accel_thr`} — score every config by **F1** and **F2** (precision = TP/(TP+FP), recall =
+Comparisons use **F-score-based config selection**. For each method (`drop`, `velocity`, `accel`,
+`accel_guard_vel`) we sweep its config grid — `drop`: {`anomaly_thr`, `centroidZ_thr`}; `velocity`: +
+{`scale`, `power`}; `accel`: + {`accel_thr`}; `accel_guard_vel`: velocity grid + {`accel_guard_thr`}
+(with `accel_prev_buffer`=5 fixed) — score every config by **F1** and **F2** (precision = TP/(TP+FP), recall =
 TP/(TP+FN); FP = false-alarm cluster count), and keep the **top-3 per F-metric** (printed for
 transparency). Two methods are then compared **top-1 × top-1 per F-metric** in the per-fall TP/FN and FP
 disagreement style: the F1 and F2 summaries are printed first, then the plots, each preceded by the full
@@ -151,6 +176,9 @@ extrapolation horizon and the TP window depend on the gap.
   (computed inline, illustration only — the detector is unchanged).
 - **Cells 37 / 38 (E/F) — accel ↔ velocity** TP/FN and FP disagreement (top-1 × top-1 per F), with
   acceleration overlaid on the plots.
+- **Cell 39 (G) — accel_guard_vel ↔ velocity** TP/FN and FP disagreement (top-1 × top-1 per F), per
+  gap. The guard grid sweeps `accel_guard_thr ∈ {1,2,3}` (`accel_prev_buffer`=5) on top of velocity's
+  grid; the point is to show the guard cutting velocity's false-alarm clusters at equal recall.
 
 ---
 
