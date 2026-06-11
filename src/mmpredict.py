@@ -1,5 +1,5 @@
 # Cell 1
-print("hello world")
+!nvidia-smi
 
 # ----------------------------------------------------------------------------
 
@@ -1006,6 +1006,9 @@ def plot_fall_window(gt_frame, centroidZ_history, loss_histories,
                      centroidVz_histories=None,
                      right_axis="anomaly",
                      predicted_point=None,
+                     predicted_points=None,
+                     accel_history=None,
+                     accel_color="g",
                      ylim_left=None,
                      ylim_right=None):
     """
@@ -1028,6 +1031,9 @@ def plot_fall_window(gt_frame, centroidZ_history, loss_histories,
         predicted_point: tuple (frame, z_value, label) to plot a marker on centroidZ axis
         ylim_left: tuple (ymin, ymax) for left y-axis, or None for auto-scale
         ylim_right: tuple (ymin, ymax) for right y-axis, or None for auto-scale
+        predicted_points: list of (frame, z_value, label) markers on centroidZ axis (generalizes predicted_point)
+        accel_history: per-frame acceleration array, or dict {name:(arr,color)}; drawn on a third offset y-axis
+        accel_color: color for the acceleration trace/axis (default "g")
     """
     gt_frame = int(gt_frame)
     plot_lo = max(0, gt_frame - plot_margin)
@@ -1041,15 +1047,19 @@ def plot_fall_window(gt_frame, centroidZ_history, loss_histories,
     anom_hi = min(len(first_loss), plot_hi - (win_len - 1))
     anom_frames = np.arange(anom_lo + (win_len - 1), anom_hi + (win_len - 1))
 
-    fig, ax1 = plt.subplots(figsize=(12, 4))
+    fig, ax1 = plt.subplots(figsize=(13, 4) if accel_history is not None else (12, 4))
     ax1.set_xlabel("Frame")
     ax1.set_ylabel("Centroid Z (m)", color="k")
     ax1.plot(frames, centroidZ_history[plot_lo:plot_hi], "k-", linewidth=2, label="centroidZ")
     ax1.tick_params(axis="y", labelcolor="k")
 
+    _pred_pts = list(predicted_points) if predicted_points else []
     if predicted_point is not None:
-        pf, pz, plabel = predicted_point
-        ax1.scatter([pf], [pz], marker='*', s=150, color='purple', zorder=5, label=plabel)
+        _pred_pts = [predicted_point] + _pred_pts
+    _pred_colors = ['purple', 'darkorange', 'teal', 'brown']
+    for _pi, (pf, pz, plabel) in enumerate(_pred_pts):
+        ax1.scatter([pf], [pz], marker='*', s=150,
+                    color=_pred_colors[_pi % len(_pred_colors)], zorder=5, label=plabel)
 
     ax2 = ax1.twinx()
 
@@ -1077,6 +1087,21 @@ def plot_fall_window(gt_frame, centroidZ_history, loss_histories,
     if ylim_right is not None:
         ax2.set_ylim(ylim_right)
 
+    ax3 = None
+    if accel_history is not None:
+        ax3 = ax1.twinx()
+        ax3.spines["right"].set_position(("axes", 1.12))  # offset the third spine
+        ax3.set_ylabel("Accel (m/s$^2$)", color=accel_color)
+        if isinstance(accel_history, dict):
+            for _nm, (_arr, _col) in accel_history.items():
+                ax3.plot(frames, np.asarray(_arr)[plot_lo:plot_hi], color=_col,
+                         linestyle="-", linewidth=1.3, alpha=0.8, label=_nm)
+        else:
+            ax3.plot(frames, np.asarray(accel_history)[plot_lo:plot_hi], color=accel_color,
+                     linestyle="-", linewidth=1.3, alpha=0.8, label="centroidAz")
+        ax3.tick_params(axis="y", labelcolor=accel_color)
+        ax3.axhline(y=0.0, color=accel_color, linestyle=":", alpha=0.3)
+
     if threshold_line is not None:
         thr_ax = ax2 if right_axis == "anomaly" else ax1
         if isinstance(threshold_line, (int, float)):
@@ -1100,7 +1125,8 @@ def plot_fall_window(gt_frame, centroidZ_history, loss_histories,
 
     lines1, labels1 = ax1.get_legend_handles_labels()
     lines2, labels2 = ax2.get_legend_handles_labels()
-    ax1.legend(lines1 + lines2, labels1 + labels2, loc="upper left", fontsize="small")
+    lines3, labels3 = (ax3.get_legend_handles_labels() if ax3 is not None else ([], []))
+    ax1.legend(lines1 + lines2 + lines3, labels1 + labels2 + labels3, loc="upper left", fontsize="small")
     if title and subtitle:
         fig.suptitle(title, fontsize=13)
         ax1.set_title(subtitle, fontsize=10, color='gray')
@@ -2331,558 +2357,517 @@ for ci, cluster in enumerate(hvrae_sl_only_fp):
 # ----------------------------------------------------------------------------
 
 # Cell 31
-# --- Debug: per-fall TP/FN disagreement between weighted-velocity configs and drop (HVRAE) ---
-# All configs use compute_metric_early_predict on HVRAE. The 'drop' config (plain centroidZ-drop
-# trigger) is the baseline; each weighted-'velocity' config (velocity extrapolation + weighted
-# anomaly) is compared against it in BOTH directions.
-# Per config: sweep the anomaly threshold, print a top-5 table ranked by the velocity config's
-# TPR/FP, then render the per-fall prints/plots at the single threshold that maximizes the number
-# of GT falls the velocity config catches but drop misses.
-debug_centroidZ_thr = 0.6
-prediction_gap = 2
-calc = compute_metric_early_predict(prediction_gap=prediction_gap, lower_bound=5)
-
-# (weight_scale, weight_power) configs for weighted-velocity detection
-velocity_configs = [(3.5, 1.0), (1.5, 2.0), (1.0, 1.0)]
-sweep = np.arange(0.1, 2.01, 0.05)
-n_gt = len(gt_start_falls)
+# --- Cell 31: shared comparison toolkit + drop <-> velocity comparison (gap in [2,3,4], HVRAE) ---
+# For each method we sweep its config grid, score every config by F1 and F2, and keep the top-3
+# per F-metric (printed for transparency). Methods are then compared TOP-1 x TOP-1 per F-metric
+# in a per-fall TP/FN disagreement style. This cell defines the toolkit (fbeta / run_config /
+# select_top_configs / cfg_label / cfg_full_label / effective_anomaly_thr / predicted_height /
+# plot_compare_fall / compare_pair / report_tpfn / report_fp / print_top3 / TOP_CONFIGS) reused by
+# cells 32, 33, 35, 36, 37, 38 — run it before them.
+GAPS = [2, 3, 4]
 win_len = 10
 
-config_results = {}  # (scale, power) -> selected threshold + detections/fp, reused by the next cell
+# Config-search grids (modest, tunable)
+F_ANOMALY_GRID = np.arange(0.2, 2.01, 0.1)
+F_CZ_GRID = [0.4, 0.5, 0.6, 0.7, 0.8]
+F_SCALE_GRID = [1.0, 1.5, 3.5]
+F_POWER_GRID = [1.0, 2.0]
+F_ACCEL_GRID = [None, 2.0, 4.0, 6.0]
 
 
-def _tpfpfn_at(thr, scale, power):
-    """Run drop + weighted-velocity detection at one anomaly threshold and return both tpfpfn."""
-    drop_det, _ = calc.detect_falls(
-        HVRAE_loss_history, centroidZ_history, thr, debug_centroidZ_thr, method='drop')
-    vel_det, _ = calc.detect_falls(
-        HVRAE_loss_history, centroidZ_history, thr, debug_centroidZ_thr,
-        method='velocity', centroidVz_history=centroidVz_history,
-        weighted=True, weight_scale=scale, weight_power=power)
-    drop_tp, drop_fp, drop_fn = calc.find_tpfpfn(drop_det, gt_start_falls, gt_predict_frames)
-    vel_tp, vel_fp, vel_fn = calc.find_tpfpfn(vel_det, gt_start_falls, gt_predict_frames)
-    return (drop_det, drop_tp, drop_fp, drop_fn), (vel_det, vel_tp, vel_fp, vel_fn)
+def fbeta(tp, fp, fn, beta):
+    """F-beta from counts: precision = TP/(TP+FP), recall = TP/(TP+FN)."""
+    if tp == 0 or (tp + fp) == 0:
+        return 0.0
+    P = tp / (tp + fp)
+    R = tp / (tp + fn)
+    if P == 0 and R == 0:
+        return 0.0
+    b2 = beta * beta
+    return (1 + b2) * P * R / (b2 * P + R)
 
 
-for scale, power in velocity_configs:
-    config_label = f"velocity (scale={scale}, power={power})"
-    print(f"\n================ {config_label} vs drop (TP/FN) ================")
+def run_config(loss_history, cfg, az_history=None):
+    """detect_falls + find_tpfpfn for a fully-specified config. Returns (dets, tp, fp, fn).
+    az_history overrides the acceleration source for method='accel' (default: global centroidAz_history)."""
+    m = cfg['method']
+    kwargs = dict(method=m, centroidZ_thr=cfg['centroidZ_thr'])
+    if m in ('velocity', 'accel'):
+        kwargs.update(centroidVz_history=centroidVz_history, weighted=True,
+                      weight_scale=cfg['scale'], weight_power=cfg['power'])
+    if m == 'accel':
+        az = az_history if az_history is not None else centroidAz_history
+        kwargs.update(centroidAz_history=az, accel_thr=cfg['accel_thr'])
+    dets, _ = calc.detect_falls(loss_history, centroidZ_history, cfg['anomaly_thr'], **kwargs)
+    tp, fp, fn = calc.find_tpfpfn(dets, gt_start_falls, gt_predict_frames)
+    return dets, tp, fp, fn
 
-    # Sweep the anomaly threshold, recording per-threshold stats
-    rows = []
-    for thr in sweep:
-        (_, drop_tp, drop_fp, drop_fn), (_, vel_tp, vel_fp, vel_fn) = _tpfpfn_at(thr, scale, power)
-        drop_tp_frames = set(int(gt_start_falls[i]) for i in drop_tp)
-        drop_fn_frames = set(int(f) for f in drop_fn)
-        vel_tp_frames = set(int(gt_start_falls[i]) for i in vel_tp)
-        vel_fn_frames = set(int(f) for f in vel_fn)
-        vtpr = len(vel_tp) / n_gt
-        vfp = len(vel_fp)
-        ratio = (vtpr / vfp) if vfp > 0 else (float('inf') if vtpr > 0 else 0.0)
-        rows.append({
-            'thr': float(thr), 'vtp': len(vel_tp), 'vfp': vfp, 'vfn': len(vel_fn),
-            'vtpr': vtpr, 'ratio': ratio, 'dtp': len(drop_tp), 'dfp': len(drop_fp),
-            'vonly': len(drop_fn_frames & vel_tp_frames),
-            'donly': len(vel_fn_frames & drop_tp_frames),
-        })
 
-    # Top-5 thresholds by velocity TPR/FP
-    top5 = sorted(rows, key=lambda r: r['ratio'], reverse=True)[:5]
-    print(f"Top-5 thresholds by velocity TPR/FP:")
-    print(f"{'thr':>5} {'vTP':>4} {'vFP':>4} {'vFN':>4} {'vTPR':>6} {'TPR/FP':>7} {'dTP':>4} {'dFP':>4} {'vOnly':>6} {'dOnly':>6}")
-    for r in top5:
-        print(f"{r['thr']:>5.2f} {r['vtp']:>4} {r['vfp']:>4} {r['vfn']:>4} {r['vtpr']:>6.3f} {r['ratio']:>7.3f} {r['dtp']:>4} {r['dfp']:>4} {r['vonly']:>6} {r['donly']:>6}")
+def _config_grid(method):
+    grid = []
+    for a in F_ANOMALY_GRID:
+        for cz in F_CZ_GRID:
+            if method == 'drop':
+                grid.append({'method': 'drop', 'anomaly_thr': float(a), 'centroidZ_thr': float(cz)})
+            else:
+                for s in F_SCALE_GRID:
+                    for p in F_POWER_GRID:
+                        if method == 'velocity':
+                            grid.append({'method': 'velocity', 'anomaly_thr': float(a),
+                                         'centroidZ_thr': float(cz), 'scale': s, 'power': p})
+                        else:
+                            for at in F_ACCEL_GRID:
+                                grid.append({'method': 'accel', 'anomaly_thr': float(a),
+                                             'centroidZ_thr': float(cz), 'scale': s, 'power': p,
+                                             'accel_thr': at})
+    return grid
 
-    # Threshold for the per-fall debug: maximize GT falls velocity catches that drop misses
-    best_row = max(rows, key=lambda r: (r['vonly'], -r['thr']))
-    best_thr = best_row['thr']
-    print(f"\nThreshold for per-fall debug (max GT falls caught by velocity, missed by drop): "
-          f"{best_thr:.2f} (vOnly={best_row['vonly']})")
 
-    # Recompute detections / tpfpfn at the chosen threshold and stash for the FP cell
-    (drop_detected, drop_tp, drop_fp, drop_fn), (vel_detected, vel_tp, vel_fp, vel_fn) = \
-        _tpfpfn_at(best_thr, scale, power)
-    config_results[(scale, power)] = {
-        'best_thr': best_thr,
-        'drop_detected': drop_detected, 'drop_fp': drop_fp,
-        'vel_detected': vel_detected, 'vel_fp': vel_fp,
-    }
+def select_top_configs(method, loss_history, az_history=None, k=3):
+    """Sweep a method's grid; return {'F1': [top-k], 'F2': [top-k]} (each cfg carries tp/fp/fn/F1/F2).
+    Tie-break prefers the smaller anomaly_thr."""
+    scored = []
+    for cfg in _config_grid(method):
+        _, tp, fp, fn = run_config(loss_history, cfg, az_history=az_history)
+        ntp, nfp, nfn = len(tp), len(fp), len(fn)
+        scored.append(dict(cfg, tp=ntp, fp=nfp, fn=nfn,
+                           F1=fbeta(ntp, nfp, nfn, 1.0), F2=fbeta(ntp, nfp, nfn, 2.0)))
+    return {fk: sorted(scored, key=lambda c: (c[fk], -c['anomaly_thr']), reverse=True)[:k]
+            for fk in ('F1', 'F2')}
 
-    # Disagreement sets in GT-frame space
-    drop_tp_frames = set(int(gt_start_falls[i]) for i in drop_tp)
-    drop_fn_frames = set(int(f) for f in drop_fn)
-    vel_tp_frames = set(int(gt_start_falls[i]) for i in vel_tp)
-    vel_fn_frames = set(int(f) for f in vel_fn)
-    caught_by_vel_only = sorted(drop_fn_frames & vel_tp_frames)   # drop misses, velocity catches
-    caught_by_drop_only = sorted(vel_fn_frames & drop_tp_frames)  # velocity misses, drop catches
 
-    print(f"drop:     TP={len(drop_tp)}, FP={len(drop_fp)}, FN={len(drop_fn)}")
-    print(f"velocity: TP={len(vel_tp)}, FP={len(vel_fp)}, FN={len(vel_fn)}")
-    print(f"GT falls missed by drop but caught by velocity: {len(caught_by_vel_only)} -> {caught_by_vel_only}")
-    print(f"GT falls missed by velocity but caught by drop: {len(caught_by_drop_only)} -> {caught_by_drop_only}")
+def cfg_label(cfg):
+    """Short label (see legend). e.g. a=0.20,cz=0.50,s=1.0,p=1.0,at=2.0"""
+    s = f"a={cfg['anomaly_thr']:.2f},cz={cfg['centroidZ_thr']:.2f}"
+    if cfg['method'] in ('velocity', 'accel'):
+        s += f",s={cfg['scale']},p={cfg['power']}"
+    if cfg['method'] == 'accel':
+        s += f",at={cfg['accel_thr']}"
+    return s
 
-    for direction, gt_frames in [(f"missed by drop, caught by {config_label}", caught_by_vel_only),
-                                 (f"missed by {config_label}, caught by drop", caught_by_drop_only)]:
-        for gt_first in gt_frames:
-            # Print debug info
-            z_at_gt = centroidZ_history[gt_first]
-            win_start = max(0, gt_first - 9)
-            z_drop = centroidZ_history[win_start] - centroidZ_history[gt_first]
-            print(f"\n--- GT fall at frame {gt_first} ({direction}) ---")
-            print(f"  centroidZ at gt_first: {z_at_gt:.3f}")
-            print(f"  centroidZ drop (10-frame window): {z_drop:.3f}")
 
-            # Aligned anomaly: for frame i, the causal anomaly is loss_history[i - (win_len-1)]
-            anom_lo = max(0, gt_first - 15 - (win_len - 1))
-            anom_hi = min(len(HVRAE_loss_history), gt_first + 16 - (win_len - 1))
-            frame_lo = anom_lo + (win_len - 1)
-            frame_hi = anom_hi + (win_len - 1)
-            frames_range = list(range(frame_lo, frame_hi))
-            pointer_parts = []
-            for idx, f_idx in enumerate(frames_range):
-                entry_str = f'{HVRAE_loss_history[anom_lo + idx]:.2f}'
-                if f_idx == gt_first:
-                    pointer_parts.append('^GT'.center(len(entry_str) + 4))
-                else:
-                    pointer_parts.append(' ' * (len(entry_str) + 4))
-            pointer_line = ''.join(pointer_parts)
-            print(f"  HVRAE anomaly (aligned, frames {frame_lo}-{frame_hi-1}): {[f'{v:.2f}' for v in HVRAE_loss_history[anom_lo:anom_hi]]}")
-            print(f"  frame indices:                          {frames_range}")
-            print(f"                                          {pointer_line}")
+def cfg_full_label(cfg):
+    """Full-name label for the print-before-plot blocks."""
+    parts = [f"anomaly_thr={cfg['anomaly_thr']:.2f}", f"centroidZ_thr={cfg['centroidZ_thr']:.2f}"]
+    if cfg['method'] in ('velocity', 'accel'):
+        parts += [f"scale={cfg['scale']}", f"power={cfg['power']}"]
+    if cfg['method'] == 'accel':
+        parts += [f"accel_thr={cfg['accel_thr']}"]
+    return ", ".join(parts)
 
-            # Plot local view (single HVRAE anomaly trace)
-            plot_fall_window(
-                gt_frame=gt_first,
-                centroidZ_history=centroidZ_history,
-                loss_histories={"HVRAE (aligned)": (HVRAE_loss_history, "r")},
-                gt_label="GT first",
-                threshold_line=best_thr,
-                title=f"GT fall {gt_first} [{config_label}]: {direction}",
-            )
+
+def effective_anomaly_thr(cfg, end_win, az_history=None):
+    """Effective (weighted) anomaly threshold at the decision window ending at end_win.
+    drop -> base anomaly_thr (no weighting). Illustration only; detector unchanged."""
+    base = cfg['anomaly_thr']
+    if cfg['method'] == 'drop':
+        return base
+    start_win = end_win - (win_len - 1)
+    if start_win < 0:
+        return base
+    Z_ref = centroidZ_history[start_win]
+    if Z_ref <= 0:
+        return base
+    t = prediction_gap * 0.1
+    est = centroidZ_history[end_win] + centroidVz_history[end_win] * t
+    if cfg['method'] == 'accel':
+        az = (az_history if az_history is not None else centroidAz_history)[end_win]
+        est += 0.5 * min(max(az, -9.8), 9.8) * t ** 2
+    ratio = max(0.0, (Z_ref - est) / Z_ref)
+    weight = 1 + cfg['scale'] * (ratio ** cfg['power'])
+    return base / weight
+
+
+def predicted_height(cfg, end_win, az_history=None):
+    """Predicted centroidZ prediction_gap frames ahead (velocity=1st-order, accel=2nd-order).
+    Returns (frame, Z) or None for drop."""
+    if cfg['method'] == 'drop':
+        return None
+    t = prediction_gap * 0.1
+    est = centroidZ_history[end_win] + centroidVz_history[end_win] * t
+    if cfg['method'] == 'accel':
+        az = (az_history if az_history is not None else centroidAz_history)[end_win]
+        est += 0.5 * min(max(az, -9.8), 9.8) * t ** 2
+    return (end_win + prediction_gap, est)
+
+
+def plot_compare_fall(center_frame, end_win, specs, fk, gt_label, title, save_path=None):
+    """One per-fall plot. specs = [{label, cfg, color, az}]. Draws each method's base (drop) or
+    effective (velocity/accel) anomaly threshold, predicted height (weighted methods), the pattern
+    window start/end vlines, and an acceleration overlay (each accel spec's az)."""
+    start_win = max(0, end_win - (win_len - 1))
+    thr_lines, pred_pts, accel_traces = [], [], {}
+    for sp in specs:
+        cfg, color, az = sp['cfg'], sp['color'], sp.get('az')
+        if cfg['method'] == 'drop':
+            thr_lines.append((cfg['anomaly_thr'], color, f"{sp['label']} base_thr={cfg['anomaly_thr']:.2f}"))
+        else:
+            eff = effective_anomaly_thr(cfg, end_win, az)
+            thr_lines.append((eff, color, f"{sp['label']} eff_thr={eff:.2f}"))
+            ph = predicted_height(cfg, end_win, az)
+            if ph is not None:
+                pred_pts.append((ph[0], ph[1], f"{sp['label']} predicted Z={ph[1]:.2f}m"))
+        if cfg['method'] == 'accel':
+            accel_traces[f"{sp['label']} Az"] = ((az if az is not None else centroidAz_history), color)
+    win_lines = [(start_win, "gray", "win start"), (end_win, "dimgray", "win end")]
+    plot_fall_window(gt_frame=center_frame, centroidZ_history=centroidZ_history,
+                     loss_histories={"HVRAE": (HVRAE_loss_history, "r")},
+                     accel_history=(accel_traces or None),
+                     gt_label=gt_label, threshold_line=thr_lines,
+                     predicted_points=(pred_pts or None),
+                     labeled_detections=win_lines, title=title, save_path=save_path)
+
+
+def compare_pair(labelA, topA, azA, labelB, topB, azB):
+    """Top-1 x top-1 per F-metric. Returns results[fk] with detections/tp/fp/fn and disagreement
+    sets A_only (A catches, B misses) / B_only (B catches, A misses)."""
+    results = {}
+    for fk in ('F1', 'F2'):
+        cfgA, cfgB = topA[fk][0], topB[fk][0]
+        a_dets, a_tp, a_fp, a_fn = run_config(HVRAE_loss_history, cfgA, az_history=azA)
+        b_dets, b_tp, b_fp, b_fn = run_config(HVRAE_loss_history, cfgB, az_history=azB)
+        a_tp_f = set(int(gt_start_falls[t]) for t in a_tp); a_fn_f = set(int(x) for x in a_fn)
+        b_tp_f = set(int(gt_start_falls[t]) for t in b_tp); b_fn_f = set(int(x) for x in b_fn)
+        results[fk] = dict(cfgA=cfgA, cfgB=cfgB, a_dets=a_dets, a_tp=a_tp, a_fp=a_fp, a_fn=a_fn,
+                           b_dets=b_dets, b_tp=b_tp, b_fp=b_fp, b_fn=b_fn,
+                           A_only=sorted(a_tp_f & b_fn_f), B_only=sorted(b_tp_f & a_fn_f))
+    return results
+
+
+def report_tpfn(results, labelA, azA, colorA, labelB, azB, colorB):
+    """#8: print F1 then F2 TP/FN summaries (no plots), then render all plots (each preceded by
+    the used configs + caught/missed context)."""
+    for fk in ('F1', 'F2'):
+        r = results[fk]
+        print(f"\n[{fk}] {labelA} (top1) vs {labelB} (top1)")
+        print(f"   {labelA}: {cfg_full_label(r['cfgA'])}  ->  TP={len(r['a_tp'])} FP={len(r['a_fp'])} FN={len(r['a_fn'])}")
+        print(f"   {labelB}: {cfg_full_label(r['cfgB'])}  ->  TP={len(r['b_tp'])} FP={len(r['b_fp'])} FN={len(r['b_fn'])}")
+        print(f"   caught by {labelA} only (missed by {labelB}): {len(r['A_only'])} -> {r['A_only']}")
+        print(f"   caught by {labelB} only (missed by {labelA}): {len(r['B_only'])} -> {r['B_only']}")
+    for fk in ('F1', 'F2'):
+        r = results[fk]
+        specs = [dict(label=labelA, cfg=r['cfgA'], color=colorA, az=azA),
+                 dict(label=labelB, cfg=r['cfgB'], color=colorB, az=azB)]
+        for frames, caught, missed in [(r['A_only'], labelA, labelB), (r['B_only'], labelB, labelA)]:
+            for gt_first in frames:
+                end_win = int(gt_first) - prediction_gap
+                print(f"\n[{fk}] GT fall {gt_first}: CAUGHT by {caught}, MISSED by {missed}")
+                print(f"   {labelA}: {cfg_full_label(r['cfgA'])}")
+                print(f"   {labelB}: {cfg_full_label(r['cfgB'])}")
+                plot_compare_fall(int(gt_first), end_win, specs, fk, gt_label="gt_start_fall",
+                                  title=f"[{fk}] GT fall {gt_first}: caught by {caught}, missed by {missed}")
+
+
+def report_fp(results, labelA, azA, colorA, labelB, azB, colorB):
+    """#8: print F1 then F2 FP-disagreement summaries (no plots), then render all FP plots."""
+    for fk in ('F1', 'F2'):
+        r = results[fk]
+        a_cl = cluster_detections(r['a_dets']); a_fpc = [a_cl[x] for x in r['a_fp']]
+        b_cl = cluster_detections(r['b_dets']); b_fpc = [b_cl[x] for x in r['b_fp']]
+        r['_a_only_fp'] = [c for c in a_fpc if not cluster_overlaps(c, b_fpc)]
+        r['_b_only_fp'] = [c for c in b_fpc if not cluster_overlaps(c, a_fpc)]
+        print(f"\n[{fk}] FP clusters — {labelA}: {len(a_fpc)}, {labelB}: {len(b_fpc)}; "
+              f"{labelA}-only: {len(r['_a_only_fp'])}, {labelB}-only: {len(r['_b_only_fp'])}")
+    for fk in ('F1', 'F2'):
+        r = results[fk]
+        specs = [dict(label=labelA, cfg=r['cfgA'], color=colorA, az=azA),
+                 dict(label=labelB, cfg=r['cfgB'], color=colorB, az=azB)]
+        for who, clusters in [(labelA, r['_a_only_fp']), (labelB, r['_b_only_fp'])]:
+            for ci, cluster in enumerate(clusters):
+                rep = int(cluster[0])
+                print(f"\n[{fk}] {who}-only FP cluster {ci} @ {cluster}; centroidZ={centroidZ_history[rep]:.3f}")
+                print(f"   {labelA}: {cfg_full_label(r['cfgA'])}")
+                print(f"   {labelB}: {cfg_full_label(r['cfgB'])}")
+                plot_compare_fall(rep, rep, specs, fk, gt_label="first det",
+                                  title=f"[{fk}] {who}-only FP cluster {ci} (frame {rep})")
+
+
+def print_top3(method, top_configs=None):
+    tc = (top_configs if top_configs is not None else TOP_CONFIGS[method])
+    for fk in ('F1', 'F2'):
+        print(f"\nTop-3 {method} configs by {fk}:")
+        for rank, c in enumerate(tc[fk]):
+            print(f"  #{rank+1}: {cfg_label(c):52s} TP={c['tp']:2d} FP={c['fp']:2d} FN={c['fn']:2d}  "
+                  f"F1={c['F1']:.3f} F2={c['F2']:.3f}")
+
+
+# ---- Legend (printed once) ----
+print("=" * 78)
+print("LEGEND  config fields:  a=anomaly_thr  cz=centroidZ_thr  s=scale  p=power  at=accel_thr")
+print("        metrics:        TP=falls caught   FP=false-alarm clusters   FN=falls missed")
+print("        F1/F2:          F-beta (precision=TP/(TP+FP), recall=TP/(TP+FN); F2 weights recall)")
+print("        comparison:     each method's top-1 config (by F1, then by F2) is compared head-to-head")
+print("=" * 78)
+
+# ---- Per gap: select drop/velocity top-3 and compare drop <-> velocity (top1 x top1) ----
+TOP_CONFIGS_BY_GAP = {}      # gap -> {method -> {'F1':[...], 'F2':[...]}}
+config_results_dv = {}       # gap -> drop<->velocity results (reused by cell 32)
+for gap in GAPS:
+    prediction_gap = gap
+    calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+    print(f"\n################  GAP = {gap}  ################")
+    print("Selecting top-3 configs by F1/F2 (sweeping drop + velocity grids)...")
+    tc = {'drop': select_top_configs('drop', HVRAE_loss_history),
+          'velocity': select_top_configs('velocity', HVRAE_loss_history)}
+    TOP_CONFIGS_BY_GAP[gap] = tc
+    print_top3('drop', tc['drop'])
+    print_top3('velocity', tc['velocity'])
+    config_results_dv[gap] = compare_pair('drop', tc['drop'], None, 'velocity', tc['velocity'], None)
+    report_tpfn(config_results_dv[gap], 'drop', None, 'blue', 'velocity', None, 'green')
+
 
 # ----------------------------------------------------------------------------
 
 # Cell 32
-# --- Debug: false-positive disagreement between weighted-velocity configs and drop (HVRAE) ---
-# Reuses each config's detections at the threshold chosen in the previous cell (config_results), so
-# cells 31/32 examine the same operating point per config. Both sides are early-predict, so FP are
-# cluster indices into each side's own clustering; cluster_overlaps finds FPs unique to one side.
-win_len = 10
-for (scale, power), res in config_results.items():
-    config_label = f"velocity (scale={scale}, power={power})"
-    drop_detected, drop_fp = res['drop_detected'], res['drop_fp']
-    vel_detected, vel_fp = res['vel_detected'], res['vel_fp']
+# --- Cell 32: drop <-> velocity FP disagreement (gap in [2,3,4]; reuses config_results_dv from cell 31) ---
+# F1 then F2 FP summaries first, then all FP plots (each preceded by the used configs).
+for gap in GAPS:
+    prediction_gap = gap
+    calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+    print(f"\n################  GAP = {gap}  ################")
+    report_fp(config_results_dv[gap], 'drop', None, 'blue', 'velocity', None, 'green')
 
-    drop_clusters = cluster_detections(drop_detected)
-    drop_fp_clusters = [drop_clusters[i] for i in drop_fp]
-    vel_clusters = cluster_detections(vel_detected)
-    vel_fp_clusters = [vel_clusters[i] for i in vel_fp]
-
-    # FPs raised by one side but not overlapping any FP of the other
-    vel_only_fp = [c for c in vel_fp_clusters if not cluster_overlaps(c, drop_fp_clusters)]
-    drop_only_fp = [c for c in drop_fp_clusters if not cluster_overlaps(c, vel_fp_clusters)]
-
-    print(f"\n================ {config_label} vs drop (FP, thr={res['best_thr']:.2f}) ================")
-    print(f"{config_label} FP clusters: {len(vel_fp_clusters)}, drop FP clusters: {len(drop_fp_clusters)}")
-    print(f"{config_label}-only FP (not in drop): {len(vel_only_fp)}")
-    print(f"drop-only FP (not in {config_label}): {len(drop_only_fp)}")
-
-    for direction, fp_clusters in [(f"{config_label}-only", vel_only_fp), ("drop-only", drop_only_fp)]:
-        for ci, cluster in enumerate(fp_clusters):
-            rep_frame = cluster[0]  # first detection in cluster
-            print(f"\n--- {direction} FP cluster {ci}, detections at frames {cluster} ---")
-            print(f"  centroidZ at first det: {centroidZ_history[rep_frame]:.3f}")
-
-            # Aligned anomaly prints: for frame i, anomaly = loss_history[i - (win_len-1)]
-            print_lo = max(0, rep_frame - 15 - (win_len - 1))
-            print_hi = min(len(HVRAE_loss_history), rep_frame + 16 - (win_len - 1))
-            print_frame_lo = print_lo + (win_len - 1)
-            print_frame_hi = print_hi + (win_len - 1)
-            frames_range = list(range(print_frame_lo, print_frame_hi))
-            pointer_parts = []
-            for f_idx in frames_range:
-                if f_idx == rep_frame:
-                    pointer_parts.append(' ^DET '.center(8))
-                else:
-                    pointer_parts.append(' ' * 8)
-            print(f"  HVRAE anomaly (aligned, frames {print_frame_lo}-{print_frame_hi-1}): {[f'{v:.2f}' for v in HVRAE_loss_history[print_lo:print_hi]]}")
-            print(f"  frame indices: {frames_range}")
-            print(f"                 {''.join(pointer_parts)}")
-
-            # Plot
-            plot_fall_window(
-                gt_frame=rep_frame,
-                centroidZ_history=centroidZ_history,
-                loss_histories={"HVRAE (aligned)": (HVRAE_loss_history, "r")},
-                gt_label="first det",
-                threshold_line=res['best_thr'],
-                title=f"{direction} FP cluster {ci} (first det at frame {rep_frame})",
-            )
 
 # ----------------------------------------------------------------------------
 
 # Cell 33
-# --- Cell A: acceleration history + sanity check (gap=2, HVRAE) ---
-# Second-order kinematics. centroidAz is a causal backward quadratic fit to centroidZ
-# (Az = 2c of Z(tau)=a+b*tau+c*tau^2), in m/s^2. This single signal drives method='accel'.
-centroidAz_history = quadratic_acceleration(centroidZ_history, win=5)
+# --- Cell 33 (A): quadratic vs numeric acceleration — sanity plot + F1/F2 comparison (gap in [2,3,4]) ---
+# numeric_acceleration is declared HERE (local to this cell) so no previous cell is changed. It is the
+# finite-difference of the radar-reported centroidVz (sensor-velocity-derived), in m/s^2 — a contrast
+# to the position-derived quadratic-fit Az that drives detection.
+def numeric_acceleration(velocity_history, win=10):
+    """Causal Az (m/s^2) from a backward linear fit of a velocity series (finite-difference).
+    At index i, slope of a line fit to velocity_history[i-win+1:i+1] divided by dt=0.1.
+    Fewer than 2 samples -> 0.0. Aligned to velocity_history."""
+    dt = 0.1
+    v = np.asarray(velocity_history, dtype=float)
+    n = len(v)
+    az = [0.0] * n
+    for i in range(n):
+        lo = max(0, i - win + 1)
+        seg = v[lo:i + 1]
+        if len(seg) < 2:
+            continue
+        tau = np.arange(len(seg), dtype=float)
+        az[i] = np.polyfit(tau, seg, 1)[0] / dt  # (m/s)/frame -> m/s^2
+    return az
 
-# Sanity: around the first GT fall the downward-accel onset (Az going strongly negative)
-# should PRECEDE the centroidZ drop, with a positive impact spike at/after landing.
-fall_idx = 0
-gt_hit = int(gt_start_falls[fall_idx])
-plot_fall_window(
-    gt_frame=gt_hit,
-    centroidZ_history=centroidZ_history,
-    loss_histories={"HVRAE": (HVRAE_loss_history, "r")},
-    centroidVz_histories={"centroidAz (m/s^2)": (centroidAz_history, "g")},
-    right_axis="velocity",   # Az drawn on the right-hand axis
-    gt_label="gt_start_fall",
-    title=f"Acceleration sanity: GT fall frame {gt_hit} (Az onset precedes the drop)",
-)
+# Detection signal: quadratic-fit Az over a 10-frame window (matches the 1 s motion pattern).
+centroidAz_history = quadratic_acceleration(centroidZ_history, win=10)
+centroidAz_numeric = numeric_acceleration(centroidVz_history, win=10)
+
+# Sanity: 3 falls, quadratic vs numeric Az on one axis (+ centroidZ for reference).
+demo_falls = [int(gt_start_falls[k]) for k in range(min(3, len(gt_start_falls)))]
+for gt_hit in demo_falls:
+    lo = max(0, gt_hit - 25); hi = min(len(centroidZ_history), gt_hit + 26)
+    fr = np.arange(lo, hi)
+    fig, axz = plt.subplots(figsize=(12, 4))
+    axz.set_xlabel("Frame"); axz.set_ylabel("Centroid Z (m)", color="k")
+    axz.plot(fr, np.asarray(centroidZ_history)[lo:hi], "k-", lw=2, label="centroidZ")
+    axz.axvline(gt_hit, color="orange", ls="--", lw=2, label=f"gt_start_fall={gt_hit}")
+    axa = axz.twinx(); axa.set_ylabel("Accel (m/s$^2$)", color="gray")
+    axa.plot(fr, np.asarray(centroidAz_history)[lo:hi], "g-", lw=1.5, label="quadratic Az (win=10)")
+    axa.plot(fr, np.asarray(centroidAz_numeric)[lo:hi], "m--", lw=1.5, label="numeric Az (radar Vz, win=10)")
+    axa.axhline(0.0, color="gray", ls=":", alpha=0.3)
+    l1, lb1 = axz.get_legend_handles_labels(); l2, lb2 = axa.get_legend_handles_labels()
+    axz.legend(l1 + l2, lb1 + lb2, loc="upper left", fontsize="small")
+    plt.title(f"Acceleration: quadratic vs numeric (GT fall {gt_hit})")
+    plt.tight_layout(); plt.show()
+
+# ---- Per gap: select accel top-3 for quadratic & numeric Az, then compare them ----
+config_results_qn = {}       # gap -> accel-quad <-> accel-numeric results
+for gap in GAPS:
+    prediction_gap = gap
+    calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+    print(f"\n################  GAP = {gap}  ################")
+    print("Selecting top-3 accel configs by F1/F2 for quadratic and numeric Az...")
+    TOP_CONFIGS_BY_GAP[gap]['accel'] = select_top_configs('accel', HVRAE_loss_history, az_history=centroidAz_history)
+    accel_numeric_top = select_top_configs('accel', HVRAE_loss_history, az_history=centroidAz_numeric)
+    print_top3('accel (quadratic Az)', TOP_CONFIGS_BY_GAP[gap]['accel'])
+    print_top3('accel (numeric Az)', accel_numeric_top)
+    config_results_qn[gap] = compare_pair('accel-quad', TOP_CONFIGS_BY_GAP[gap]['accel'], centroidAz_history,
+                                          'accel-numeric', accel_numeric_top, centroidAz_numeric)
+    report_tpfn(config_results_qn[gap], 'accel-quad', centroidAz_history, 'green',
+                'accel-numeric', centroidAz_numeric, 'darkorange')
+    report_fp(config_results_qn[gap], 'accel-quad', centroidAz_history, 'green',
+              'accel-numeric', centroidAz_numeric, 'darkorange')
 
 
 # ----------------------------------------------------------------------------
 
 # Cell 34
-# --- Cell B: accel ROC sweep (anomaly-threshold sweep, gap=2, HVRAE) ---
-gap = 2
-calc = compute_metric_early_predict(prediction_gap=gap)
+# --- Cell 34 (B): accel ROC sweep (anomaly-threshold sweep, gap in [2,3,4], HVRAE) ---
 MVP = dict(weighted=True, weight_scale=3.5, weight_power=1.0)  # fixed weighted-velocity baseline
-
-# (1) Sweep accel_thr to pick small/medium/large gate levels: report best TPR achievable at <=2 FP.
-print("accel_thr sweep (gap=2, centroidZ_thr=0.6, anomaly threshold swept internally):")
-for at in np.arange(0.0, 9.01, 0.5):
-    tpr, fpr = calc.cal_roc_anomaly(
-        HVRAE_loss_history, centroidZ_history, gt_start_falls, gt_predict_frames,
-        method='accel', centroidVz_history=centroidVz_history,
-        centroidAz_history=centroidAz_history, accel_thr=(at if at > 0 else None),
-        centroidZ_thr=0.6, **MVP)
-    cand = [tpr[i] for i in range(len(fpr)) if fpr[i] <= 2]
-    print(f"  accel_thr={at:4.1f} (~{at/9.8:.2f} g): max TPR @<=2 FP = {max(cand) if cand else 0.0:.3f}")
-
-# Gate levels reused by Cells C/D/E/F (refine from the sweep above if needed).
+# Gate levels reused by cells 33/35/36 selection grid is separate; these are just for the ROC display.
 ACCEL_THR_LEVELS = {'small': 2.0, 'medium': 4.0, 'large': 6.0}
 
-# (2) ROC comparison: drop / weighted-velocity (MVP) / accel #1-only / accel #1+#2 (3 gate levels).
-for cz_thr in [0.4, 0.6, 0.8]:
-    plt.figure(figsize=(10, 6))
-    tpr, fpr = calc.cal_roc_anomaly(
-        HVRAE_loss_history, centroidZ_history, gt_start_falls, gt_predict_frames,
-        method='drop', centroidZ_thr=cz_thr)
-    plt.plot(fpr, tpr, 'k-', linewidth=2, label='drop')
+for gap in GAPS:
+    prediction_gap = gap
+    calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+    print(f"\n################  GAP = {gap}  ################")
 
-    tpr, fpr = calc.cal_roc_anomaly(
-        HVRAE_loss_history, centroidZ_history, gt_start_falls, gt_predict_frames,
-        method='velocity', centroidVz_history=centroidVz_history, centroidZ_thr=cz_thr, **MVP)
-    plt.plot(fpr, tpr, 'b--', linewidth=2, label='weighted-velocity (MVP)')
-
-    tpr, fpr = calc.cal_roc_anomaly(
-        HVRAE_loss_history, centroidZ_history, gt_start_falls, gt_predict_frames,
-        method='accel', centroidVz_history=centroidVz_history,
-        centroidAz_history=centroidAz_history, accel_thr=None, centroidZ_thr=cz_thr, **MVP)
-    plt.plot(fpr, tpr, 'g-', linewidth=2, label='accel #1 (no gate)')
-
-    for (name, at), color in zip(ACCEL_THR_LEVELS.items(), ['c', 'm', 'r']):
+    # (1) Sweep accel_thr to gauge gate levels: best TPR achievable at <=2 FP.
+    print(f"accel_thr sweep (gap={gap}, centroidZ_thr=0.6, anomaly threshold swept internally):")
+    for at in np.arange(0.0, 9.01, 0.5):
         tpr, fpr = calc.cal_roc_anomaly(
             HVRAE_loss_history, centroidZ_history, gt_start_falls, gt_predict_frames,
             method='accel', centroidVz_history=centroidVz_history,
-            centroidAz_history=centroidAz_history, accel_thr=at, centroidZ_thr=cz_thr, **MVP)
-        plt.plot(fpr, tpr, color=color, linewidth=2, label=f'accel #1+#2 (thr {name}={at})')
+            centroidAz_history=centroidAz_history, accel_thr=(at if at > 0 else None),
+            centroidZ_thr=0.6, **MVP)
+        cand = [tpr[i] for i in range(len(fpr)) if fpr[i] <= 2]
+        print(f"  accel_thr={at:4.1f} (~{at/9.8:.2f} g): max TPR @<=2 FP = {max(cand) if cand else 0.0:.3f}")
 
-    plt.xlim(-0.1, 31)
-    plt.xticks(np.arange(0, 32, 2))
-    plt.ylim(0.0, 1.1)
-    plt.title(f'DS2 Accel ROC (anomaly sweep, gap={gap}, centroidZ_thr={cz_thr})')
-    plt.xlabel('Number of False Alarms')
-    plt.ylabel('True Fall Detection Rate')
-    plt.legend(loc='lower right', fontsize='small')
-    plt.tight_layout()
-    plt.show()
+    # (2) ROC comparison: drop / weighted-velocity (MVP) / accel #1-only / accel #1+#2 (3 gate levels).
+    for cz_thr in [0.4, 0.6, 0.8]:
+        plt.figure(figsize=(10, 6))
+        tpr, fpr = calc.cal_roc_anomaly(
+            HVRAE_loss_history, centroidZ_history, gt_start_falls, gt_predict_frames,
+            method='drop', centroidZ_thr=cz_thr)
+        plt.plot(fpr, tpr, 'k-', linewidth=2, label='drop')
+
+        tpr, fpr = calc.cal_roc_anomaly(
+            HVRAE_loss_history, centroidZ_history, gt_start_falls, gt_predict_frames,
+            method='velocity', centroidVz_history=centroidVz_history, centroidZ_thr=cz_thr, **MVP)
+        plt.plot(fpr, tpr, 'b--', linewidth=2, label='weighted-velocity (MVP)')
+
+        tpr, fpr = calc.cal_roc_anomaly(
+            HVRAE_loss_history, centroidZ_history, gt_start_falls, gt_predict_frames,
+            method='accel', centroidVz_history=centroidVz_history,
+            centroidAz_history=centroidAz_history, accel_thr=None, centroidZ_thr=cz_thr, **MVP)
+        plt.plot(fpr, tpr, 'g-', linewidth=2, label='accel #1 (no gate)')
+
+        for (name, at), color in zip(ACCEL_THR_LEVELS.items(), ['c', 'm', 'r']):
+            tpr, fpr = calc.cal_roc_anomaly(
+                HVRAE_loss_history, centroidZ_history, gt_start_falls, gt_predict_frames,
+                method='accel', centroidVz_history=centroidVz_history,
+                centroidAz_history=centroidAz_history, accel_thr=at, centroidZ_thr=cz_thr, **MVP)
+            plt.plot(fpr, tpr, color=color, linewidth=2, label=f'accel #1+#2 (thr {name}={at})')
+
+        plt.xlim(-0.1, 31)
+        plt.xticks(np.arange(0, 32, 2))
+        plt.ylim(0.0, 1.1)
+        plt.title(f'DS2 Accel ROC (anomaly sweep, gap={gap}, centroidZ_thr={cz_thr})')
+        plt.xlabel('Number of False Alarms')
+        plt.ylabel('True Fall Detection Rate')
+        plt.legend(loc='lower right', fontsize='small')
+        plt.tight_layout()
+        plt.show()
 
 
 # ----------------------------------------------------------------------------
 
 # Cell 35
-# --- Cell C: classifier — which GT falls does accel catch that weighted-velocity misses? (gap=2) ---
-demo_gap = 2
-accel_thr = ACCEL_THR_LEVELS['medium']
-MVP = dict(weighted=True, weight_scale=3.5, weight_power=1.0)
+# --- Cell 35 (C): per-GT-fall classifier at each method's F1-top-1 config (gap in [2,3,4], HVRAE) ---
+for gap in GAPS:
+    prediction_gap = gap
+    calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+    print(f"\n################  GAP = {gap}  ################")
+    dcfg = TOP_CONFIGS_BY_GAP[gap]['drop']['F1'][0]
+    vcfg = TOP_CONFIGS_BY_GAP[gap]['velocity']['F1'][0]
+    acfg = TOP_CONFIGS_BY_GAP[gap]['accel']['F1'][0]
+    print(f"drop  (F1 top1): {cfg_full_label(dcfg)}")
+    print(f"vel   (F1 top1): {cfg_full_label(vcfg)}")
+    print(f"accel (F1 top1): {cfg_full_label(acfg)}")
 
-# Sweep anomaly threshold to maximize accel-only count (accel TP, weighted-velocity FN),
-# subject to accel FN <= 15 (mirrors the Cell-21 constraint).
-best_thr, best_count = 0.1, -1
-for thr in np.arange(0.1, 2.01, 0.05):
-    calc_tmp = compute_metric_early_predict(prediction_gap=demo_gap)
-    v_dets, _ = calc_tmp.detect_falls(
-        HVRAE_loss_history, centroidZ_history, thr, centroidZ_thr=0.6,
-        method='velocity', centroidVz_history=centroidVz_history, **MVP)
-    a_dets, _ = calc_tmp.detect_falls(
-        HVRAE_loss_history, centroidZ_history, thr, centroidZ_thr=0.6,
-        method='accel', centroidVz_history=centroidVz_history,
-        centroidAz_history=centroidAz_history, accel_thr=accel_thr, **MVP)
-    v_tp, _, _ = calc_tmp.find_tpfpfn(v_dets, gt_start_falls, gt_predict_frames)
-    a_tp, _, a_fn = calc_tmp.find_tpfpfn(a_dets, gt_start_falls, gt_predict_frames)
-    if len(a_fn) > 15:
-        continue
-    a_only = len(set(a_tp) - set(v_tp))
-    if a_only > best_count:
-        best_count, best_thr = a_only, thr
+    drop_dets, drop_tp, drop_fp, drop_fn = run_config(HVRAE_loss_history, dcfg)
+    vel_dets, vel_tp, vel_fp, vel_fn = run_config(HVRAE_loss_history, vcfg)
+    acc_dets, acc_tp, acc_fp, acc_fn = run_config(HVRAE_loss_history, acfg)
+    vel_s, acc_s = set(vel_tp), set(acc_tp)
 
-anomaly_thr = best_thr
-print(f"Best anomaly_thr: {anomaly_thr:.2f} (accel_only={best_count}, accel_thr={accel_thr})")
+    accel_only, mvp_only, both_tp, neither = [], [], [], []
+    for idx in range(len(gt_start_falls)):
+        ia, iv = idx in acc_s, idx in vel_s
+        entry = (idx, int(gt_start_falls[idx]))
+        if ia and not iv: accel_only.append(entry)
+        elif iv and not ia: mvp_only.append(entry)
+        elif ia and iv: both_tp.append(entry)
+        else: neither.append(entry)
+    print(f"\nAccel-only TP: {len(accel_only)} -> {accel_only}")
+    print(f"MVP-only TP:   {len(mvp_only)} -> {mvp_only}")
+    print(f"Both TP:       {len(both_tp)} -> {both_tp}")
+    print(f"Neither:       {len(neither)} -> {neither}")
+    print(f"\ndrop:     {len(drop_tp)} TP / {len(drop_fp)} FP / {len(drop_fn)} FN")
+    print(f"velocity: {len(vel_tp)} TP / {len(vel_fp)} FP / {len(vel_fn)} FN")
+    print(f"accel:    {len(acc_tp)} TP / {len(acc_fp)} FP / {len(acc_fn)} FN")
 
-# Classify each GT fall at the chosen threshold.
-calc = compute_metric_early_predict(prediction_gap=demo_gap)
-drop_dets, _ = calc.detect_falls(
-    HVRAE_loss_history, centroidZ_history, anomaly_thr, centroidZ_thr=0.6, method='drop')
-vel_dets, _ = calc.detect_falls(
-    HVRAE_loss_history, centroidZ_history, anomaly_thr, centroidZ_thr=0.6,
-    method='velocity', centroidVz_history=centroidVz_history, **MVP)
-acc_dets, _ = calc.detect_falls(
-    HVRAE_loss_history, centroidZ_history, anomaly_thr, centroidZ_thr=0.6,
-    method='accel', centroidVz_history=centroidVz_history,
-    centroidAz_history=centroidAz_history, accel_thr=accel_thr, **MVP)
-
-drop_tp, drop_fp, drop_fn = calc.find_tpfpfn(drop_dets, gt_start_falls, gt_predict_frames)
-vel_tp, vel_fp, vel_fn = calc.find_tpfpfn(vel_dets, gt_start_falls, gt_predict_frames)
-acc_tp, acc_fp, acc_fn = calc.find_tpfpfn(acc_dets, gt_start_falls, gt_predict_frames)
-drop_s, vel_s, acc_s = set(drop_tp), set(vel_tp), set(acc_tp)
-
-accel_only, mvp_only, both_tp, neither = [], [], [], []
-for idx in range(len(gt_start_falls)):
-    ia, iv = idx in acc_s, idx in vel_s
-    entry = (idx, int(gt_start_falls[idx]))
-    if ia and not iv:
-        accel_only.append(entry)
-    elif iv and not ia:
-        mvp_only.append(entry)
-    elif ia and iv:
-        both_tp.append(entry)
+    # Sample plot: only an accel-only fall (skip if none — nothing to showcase).
+    if accel_only:
+        rep_hit = int(gt_start_falls[accel_only[0][0]])
+        print(f"\nSample accel-only fall {rep_hit}:")
+        print(f"   velocity: {cfg_full_label(vcfg)}")
+        print(f"   accel:    {cfg_full_label(acfg)}")
+        specs = [dict(label='velocity', cfg=vcfg, color='green', az=None),
+                 dict(label='accel', cfg=acfg, color='magenta', az=centroidAz_history)]
+        plot_compare_fall(rep_hit, rep_hit - prediction_gap, specs, 'F1', gt_label='gt_start_fall',
+                          title=f"Accel-only fall {rep_hit} (velocity vs accel)")
     else:
-        neither.append(entry)
-
-print(f"Accel-only TP (accel catches, MVP misses): {len(accel_only)} — {accel_only}")
-print(f"MVP-only TP  (MVP catches, accel misses):  {len(mvp_only)} — {mvp_only}")
-print(f"Both TP:                                   {len(both_tp)} — {both_tp}")
-print(f"Neither (both FN):                         {len(neither)} — {neither}")
-print(f"\nDrop:             {len(drop_tp)} TP / {len(drop_fp)} FP / {len(drop_fn)} FN")
-print(f"Weighted-velocity: {len(vel_tp)} TP / {len(vel_fp)} FP / {len(vel_fn)} FN")
-print(f"Accel (thr={accel_thr}): {len(acc_tp)} TP / {len(acc_fp)} FP / {len(acc_fn)} FN")
+        print(f"\nNo accel-only fall at gap={gap} — skipping sample plot.")
 
 
 # ----------------------------------------------------------------------------
 
 # Cell 36
-# --- Cell D: milestone demo — MVP vs Accel first detection on an accel-only fall (gap=2) ---
-# Uses accel_only / vel_dets / acc_dets / anomaly_thr / accel_thr from Cell C.
-DEMO_FALL_IDX = (accel_only[0][0] if accel_only else
-                 (both_tp[0][0] if both_tp else 0))
-demo_gap = 2
-gt_hit = int(gt_start_falls[DEMO_FALL_IDX])
+# --- Cell 36 (D): MVP (velocity) vs Accel demo at F1-top-1 configs (gap in [2,3,4]) ---
+# Plots both methods' effective anomaly thresholds, predicted heights (1st-order velocity, 2nd-order
+# accel), pattern-window lines, and the acceleration trace. Thresholds/heights are illustrative
+# (detector unchanged).
+for gap in GAPS:
+    prediction_gap = gap
+    calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+    print(f"\n################  GAP = {gap}  ################")
+    vcfg = TOP_CONFIGS_BY_GAP[gap]['velocity']['F1'][0]
+    acfg = TOP_CONFIGS_BY_GAP[gap]['accel']['F1'][0]
+    vel_dets, vel_tp, _, _ = run_config(HVRAE_loss_history, vcfg)
+    acc_dets, acc_tp, _, _ = run_config(HVRAE_loss_history, acfg)
 
-vel_near = sorted([d for d in vel_dets if gt_hit - 30 <= d <= gt_hit + 30])
-acc_near = sorted([d for d in acc_dets if gt_hit - 30 <= d <= gt_hit + 30])
-
-labeled = []
-if vel_near:
-    labeled.append((vel_near[0], "blue", f"MVP first={vel_near[0]}"))
-if acc_near:
-    labeled.append((acc_near[0], "magenta", f"Accel first={acc_near[0]}"))
-
-# Second-order predicted point at the decision frame end_win = gt_hit - gap.
-end_win = gt_hit - demo_gap
-t = demo_gap * 0.1
-az_used = min(max(centroidAz_history[end_win], -9.8), 9.8)
-est_Z = centroidZ_history[end_win] + centroidVz_history[end_win] * t + 0.5 * az_used * t ** 2
-gate_lo = max(0, end_win - 5)
-az_min_recent = min(centroidAz_history[gate_lo:end_win + 1])
-
-plot_fall_window(
-    gt_frame=gt_hit,
-    centroidZ_history=centroidZ_history,
-    loss_histories={"Anomaly Score": (HVRAE_loss_history, "r")},
-    gt_label="gt_start_fall",
-    title="MVP vs Accel prediction",
-    subtitle=(f"gap={demo_gap}, anomaly_thr={anomaly_thr:.2f}, accel_thr={accel_thr}, "
-              f"Az@end={centroidAz_history[end_win]:.2f}, min Az(recent)={az_min_recent:.2f}"),
-    threshold_line=anomaly_thr,
-    labeled_detections=labeled,
-    predicted_point=(end_win + demo_gap, est_Z, f"2nd-order predicted Z={est_Z:.2f}m"),
-    save_path=os.path.join(project_path, 'data', 'DS2', 'accel_demo.png'),
-)
-
-print(f"--- Demo fall idx={DEMO_FALL_IDX}, gt_frame={gt_hit}, gap={demo_gap} ---")
-print(f"MVP   first detection: {vel_near[0] if vel_near else 'none'}")
-print(f"Accel first detection: {acc_near[0] if acc_near else 'none'}")
-print(f"2nd-order predicted Z @frame {end_win + demo_gap}: {est_Z:.3f} m  (Az@end={centroidAz_history[end_win]:.2f})")
+    accel_extra = sorted(set(acc_tp) - set(vel_tp))   # accel-only falls (caught by accel, missed by MVP)
+    if accel_extra:
+        DEMO_FALL_IDX = accel_extra[0]
+        gt_hit = int(gt_start_falls[DEMO_FALL_IDX])
+        end_win = gt_hit - prediction_gap
+        vel_near = sorted([d for d in vel_dets if gt_hit - 30 <= d <= gt_hit + 30])
+        acc_near = sorted([d for d in acc_dets if gt_hit - 30 <= d <= gt_hit + 30])
+        ev = effective_anomaly_thr(vcfg, end_win)
+        ea = effective_anomaly_thr(acfg, end_win, centroidAz_history)
+        pv = predicted_height(vcfg, end_win)
+        pa = predicted_height(acfg, end_win, centroidAz_history)
+        print(f"Demo accel-only fall {gt_hit} (gap={prediction_gap})")
+        print(f"  velocity (F1 top1): {cfg_full_label(vcfg)}")
+        print(f"     first det: {vel_near[0] if vel_near else 'none'}, eff_thr={ev:.3f}, predicted Z={pv[1]:.3f} m")
+        print(f"  accel    (F1 top1): {cfg_full_label(acfg)}")
+        print(f"     first det: {acc_near[0] if acc_near else 'none'}, eff_thr={ea:.3f}, predicted Z={pa[1]:.3f} m")
+        specs = [dict(label='velocity', cfg=vcfg, color='green', az=None),
+                 dict(label='accel', cfg=acfg, color='magenta', az=centroidAz_history)]
+        plot_compare_fall(gt_hit, end_win, specs, 'F1', gt_label='gt_start_fall',
+                          title=f"MVP (velocity, 1st-order) vs Accel (2nd-order) — accel-only fall {gt_hit}",
+                          save_path=os.path.join(project_path, 'data', 'DS2', 'accel_demo.png'))
+    else:
+        print(f"No accel-only fall at gap={gap} — skipping demo plot.")
 
 
 # ----------------------------------------------------------------------------
 
 # Cell 37
-# --- Cell E: per-fall TP/FN disagreement — accel configs vs fixed weighted-velocity (3.5,1.0) ---
-# Mirrors Cell 31. Baseline = weighted velocity (scale=3.5, power=1.0), FIXED for every accel config.
-# Accel grid = 3 (weight_scale, weight_power) x 3 accel_thr (small/medium/large) = 9 configs.
-# Per config: sweep anomaly threshold, print a top-5 table ranked by accel TPR/FP, then render the
-# per-fall prints/plots at the threshold that maximizes GT falls accel catches but velocity misses.
-debug_centroidZ_thr = 0.6
-prediction_gap = 2
-calc = compute_metric_early_predict(prediction_gap=prediction_gap, lower_bound=5)
-
-scale_power_configs = [(3.5, 1.0), (1.5, 2.0), (1.0, 1.0)]
-accel_levels = ACCEL_THR_LEVELS  # {'small':..,'medium':..,'large':..}
-sweep = np.arange(0.1, 2.01, 0.05)
-n_gt = len(gt_start_falls)
-win_len = 10
-
-config_results = {}  # (scale, power, accel_thr) -> threshold + detections/fp, reused by Cell F
-
-
-def _tpfpfn_at(thr, scale, power, accel_thr):
-    """Fixed weighted-velocity (3.5,1.0) baseline + one accel config at a single anomaly threshold."""
-    vel_det, _ = calc.detect_falls(
-        HVRAE_loss_history, centroidZ_history, thr, debug_centroidZ_thr,
-        method='velocity', centroidVz_history=centroidVz_history,
-        weighted=True, weight_scale=3.5, weight_power=1.0)
-    acc_det, _ = calc.detect_falls(
-        HVRAE_loss_history, centroidZ_history, thr, debug_centroidZ_thr,
-        method='accel', centroidVz_history=centroidVz_history,
-        centroidAz_history=centroidAz_history,
-        weighted=True, weight_scale=scale, weight_power=power, accel_thr=accel_thr)
-    vel = calc.find_tpfpfn(vel_det, gt_start_falls, gt_predict_frames)
-    acc = calc.find_tpfpfn(acc_det, gt_start_falls, gt_predict_frames)
-    return (vel_det,) + vel, (acc_det,) + acc
-
-
-for scale, power in scale_power_configs:
-    for lvl, accel_thr in accel_levels.items():
-        config_label = f"accel(scale={scale}, power={power}, thr={lvl}={accel_thr})"
-        print(f"\n================ {config_label} vs weighted-velocity(3.5,1.0) (TP/FN) ================")
-
-        rows = []
-        for thr in sweep:
-            (_, v_tp, v_fp, v_fn), (_, a_tp, a_fp, a_fn) = _tpfpfn_at(thr, scale, power, accel_thr)
-            v_tp_frames = set(int(gt_start_falls[i]) for i in v_tp)
-            v_fn_frames = set(int(f) for f in v_fn)
-            a_tp_frames = set(int(gt_start_falls[i]) for i in a_tp)
-            a_fn_frames = set(int(f) for f in a_fn)
-            atpr = len(a_tp) / n_gt
-            afp = len(a_fp)
-            ratio = (atpr / afp) if afp > 0 else (float('inf') if atpr > 0 else 0.0)
-            rows.append({
-                'thr': float(thr), 'atp': len(a_tp), 'afp': afp, 'afn': len(a_fn),
-                'atpr': atpr, 'ratio': ratio, 'vtp': len(v_tp), 'vfp': len(v_fp),
-                'aonly': len(v_fn_frames & a_tp_frames),
-                'vonly': len(a_fn_frames & v_tp_frames),
-            })
-
-        top5 = sorted(rows, key=lambda r: r['ratio'], reverse=True)[:5]
-        print("Top-5 thresholds by accel TPR/FP:")
-        print(f"{'thr':>5} {'aTP':>4} {'aFP':>4} {'aFN':>4} {'aTPR':>6} {'TPR/FP':>7} {'vTP':>4} {'vFP':>4} {'aOnly':>6} {'vOnly':>6}")
-        for r in top5:
-            print(f"{r['thr']:>5.2f} {r['atp']:>4} {r['afp']:>4} {r['afn']:>4} {r['atpr']:>6.3f} {r['ratio']:>7.3f} {r['vtp']:>4} {r['vfp']:>4} {r['aonly']:>6} {r['vonly']:>6}")
-
-        best_row = max(rows, key=lambda r: (r['aonly'], -r['thr']))
-        best_thr = best_row['thr']
-        print(f"\nThreshold for per-fall debug (max GT falls caught by accel, missed by velocity): "
-              f"{best_thr:.2f} (aOnly={best_row['aonly']})")
-
-        (vel_detected, v_tp, v_fp, v_fn), (acc_detected, a_tp, a_fp, a_fn) = \
-            _tpfpfn_at(best_thr, scale, power, accel_thr)
-        config_results[(scale, power, accel_thr)] = {
-            'best_thr': best_thr,
-            'vel_detected': vel_detected, 'vel_fp': v_fp,
-            'acc_detected': acc_detected, 'acc_fp': a_fp,
-        }
-
-        v_tp_frames = set(int(gt_start_falls[i]) for i in v_tp)
-        v_fn_frames = set(int(f) for f in v_fn)
-        a_tp_frames = set(int(gt_start_falls[i]) for i in a_tp)
-        a_fn_frames = set(int(f) for f in a_fn)
-        caught_by_accel_only = sorted(v_fn_frames & a_tp_frames)
-        caught_by_vel_only = sorted(a_fn_frames & v_tp_frames)
-
-        print(f"weighted-velocity: TP={len(v_tp)}, FP={len(v_fp)}, FN={len(v_fn)}")
-        print(f"accel:             TP={len(a_tp)}, FP={len(a_fp)}, FN={len(a_fn)}")
-        print(f"GT falls missed by velocity but caught by accel: {len(caught_by_accel_only)} -> {caught_by_accel_only}")
-        print(f"GT falls missed by accel but caught by velocity: {len(caught_by_vel_only)} -> {caught_by_vel_only}")
-
-        for direction, gt_frames in [(f"missed by velocity, caught by {config_label}", caught_by_accel_only),
-                                     (f"missed by {config_label}, caught by velocity", caught_by_vel_only)]:
-            for gt_first in gt_frames:
-                z_at_gt = centroidZ_history[gt_first]
-                win_start = max(0, gt_first - 9)
-                z_drop = centroidZ_history[win_start] - centroidZ_history[gt_first]
-                print(f"\n--- GT fall at frame {gt_first} ({direction}) ---")
-                print(f"  centroidZ at gt_first: {z_at_gt:.3f}")
-                print(f"  centroidZ drop (10-frame window): {z_drop:.3f}")
-
-                anom_lo = max(0, gt_first - 15 - (win_len - 1))
-                anom_hi = min(len(HVRAE_loss_history), gt_first + 16 - (win_len - 1))
-                frame_lo = anom_lo + (win_len - 1)
-                frame_hi = anom_hi + (win_len - 1)
-                frames_range = list(range(frame_lo, frame_hi))
-                print(f"  HVRAE anomaly (aligned, frames {frame_lo}-{frame_hi-1}): {[f'{v:.2f}' for v in HVRAE_loss_history[anom_lo:anom_hi]]}")
-                print(f"  centroidAz    (per-frame, frames {frame_lo}-{frame_hi-1}): {[f'{centroidAz_history[f]:.1f}' for f in frames_range]}")
-                print(f"  frame indices:                          {frames_range}")
-
-                plot_fall_window(
-                    gt_frame=gt_first,
-                    centroidZ_history=centroidZ_history,
-                    loss_histories={"HVRAE (aligned)": (HVRAE_loss_history, "r")},
-                    gt_label="GT first",
-                    threshold_line=best_thr,
-                    title=f"GT fall {gt_first} [{config_label}]: {direction}",
-                )
+# --- Cell 37 (E): accel <-> velocity comparison (top-1 x top-1 per F-metric; gap in [2,3,4], HVRAE) ---
+# Reuses TOP_CONFIGS_BY_GAP (velocity from cell 31, accel from cell 33) and the toolkit from cell 31.
+# F1 then F2 TP/FN summaries first, then all plots (acceleration overlaid).
+config_results_av = {}       # gap -> accel<->velocity results (reused by cell 38)
+for gap in GAPS:
+    prediction_gap = gap
+    calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+    print(f"\n################  GAP = {gap}  ################")
+    tc = TOP_CONFIGS_BY_GAP[gap]
+    config_results_av[gap] = compare_pair('accel', tc['accel'], centroidAz_history,
+                                          'velocity', tc['velocity'], None)
+    report_tpfn(config_results_av[gap], 'accel', centroidAz_history, 'magenta', 'velocity', None, 'green')
 
 
 # ----------------------------------------------------------------------------
 
 # Cell 38
-# --- Cell F: false-positive disagreement — accel configs vs fixed weighted-velocity (3.5,1.0) ---
-# Mirrors Cell 32. Reuses each config's best_thr detections from config_results (Cell E), so cells
-# E/F share one operating point per config. Both sides are early-predict, so FP are cluster indices
-# into each side's own clustering; cluster_overlaps finds FPs unique to one side.
-win_len = 10
-for (scale, power, accel_thr), res in config_results.items():
-    config_label = f"accel(scale={scale}, power={power}, thr={accel_thr})"
-    vel_detected, vel_fp = res['vel_detected'], res['vel_fp']
-    acc_detected, acc_fp = res['acc_detected'], res['acc_fp']
-
-    vel_clusters = cluster_detections(vel_detected)
-    vel_fp_clusters = [vel_clusters[i] for i in vel_fp]
-    acc_clusters = cluster_detections(acc_detected)
-    acc_fp_clusters = [acc_clusters[i] for i in acc_fp]
-
-    acc_only_fp = [c for c in acc_fp_clusters if not cluster_overlaps(c, vel_fp_clusters)]
-    vel_only_fp = [c for c in vel_fp_clusters if not cluster_overlaps(c, acc_fp_clusters)]
-
-    print(f"\n================ {config_label} vs weighted-velocity(3.5,1.0) (FP, thr={res['best_thr']:.2f}) ================")
-    print(f"accel FP clusters: {len(acc_fp_clusters)}, velocity FP clusters: {len(vel_fp_clusters)}")
-    print(f"accel-only FP (not in velocity): {len(acc_only_fp)}")
-    print(f"velocity-only FP (not in accel): {len(vel_only_fp)}")
-
-    for direction, fp_clusters in [(f"{config_label}-only", acc_only_fp), ("velocity-only", vel_only_fp)]:
-        for ci, cluster in enumerate(fp_clusters):
-            rep_frame = cluster[0]
-            print(f"\n--- {direction} FP cluster {ci}, detections at frames {cluster} ---")
-            print(f"  centroidZ at first det: {centroidZ_history[rep_frame]:.3f}")
-
-            print_lo = max(0, rep_frame - 15 - (win_len - 1))
-            print_hi = min(len(HVRAE_loss_history), rep_frame + 16 - (win_len - 1))
-            print_frame_lo = print_lo + (win_len - 1)
-            print_frame_hi = print_hi + (win_len - 1)
-            frames_range = list(range(print_frame_lo, print_frame_hi))
-            print(f"  HVRAE anomaly (aligned, frames {print_frame_lo}-{print_frame_hi-1}): {[f'{v:.2f}' for v in HVRAE_loss_history[print_lo:print_hi]]}")
-            print(f"  centroidAz    (per-frame, frames {print_frame_lo}-{print_frame_hi-1}): {[f'{centroidAz_history[f]:.1f}' for f in frames_range]}")
-            print(f"  frame indices: {frames_range}")
-
-            plot_fall_window(
-                gt_frame=rep_frame,
-                centroidZ_history=centroidZ_history,
-                loss_histories={"HVRAE (aligned)": (HVRAE_loss_history, "r")},
-                gt_label="first det",
-                threshold_line=res['best_thr'],
-                title=f"{direction} FP cluster {ci} (first det at frame {rep_frame})",
-            )
+# --- Cell 38 (F): accel <-> velocity FP disagreement (gap in [2,3,4]; reuses config_results_av from cell 37) ---
+for gap in GAPS:
+    prediction_gap = gap
+    calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+    print(f"\n################  GAP = {gap}  ################")
+    report_fp(config_results_av[gap], 'accel', centroidAz_history, 'magenta', 'velocity', None, 'green')

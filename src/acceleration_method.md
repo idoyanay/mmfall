@@ -75,7 +75,8 @@ gate (uses #1 only).
 
 ## Estimating acceleration: causal quadratic fit
 
-`Az` is produced by `quadratic_acceleration(centroidZ_history, win=5)`:
+`Az` is produced by `quadratic_acceleration(centroidZ_history, win=10)` (the notebook uses a 10-frame
+window to match the 1 s motion pattern; the helper's default is `win=5`):
 
 - At each frame `i`, fit `Z(τ) = a + b·τ + c·τ²` (τ in frames) by least squares over the
   **backward** window `[i−win+1, i]`, then take `Az = 2c`, converted to m/s² via
@@ -113,26 +114,43 @@ no noise-model tuning.
 | `centroidAz_history` | per-frame `Az` (m/s²) from `quadratic_acceleration` | required for `accel` |
 | `accel_thr` | gate threshold; `min Az` in the recent window must be ≤ `−accel_thr` | `None` (gate off) |
 | `g_clamp` | clamp on `|Az|` used in the extrapolation (free-fall bound) | `9.8` |
-| `win` | quadratic-fit window length (in `quadratic_acceleration`) | `5` |
+| `win` | quadratic-fit window length (in `quadratic_acceleration`) | `5` (notebook uses `10`) |
 
 ---
 
 ## Evaluation (notebook cells)
 
-Six analysis cells (gap=2, HVRAE only) were appended:
+Comparisons use **F-score-based config selection**. For each method (`drop`, `velocity`, `accel`) we
+sweep its config grid — `drop`: {`anomaly_thr`, `centroidZ_thr`}; `velocity`: + {`scale`, `power`};
+`accel`: + {`accel_thr`} — score every config by **F1** and **F2** (precision = TP/(TP+FP), recall =
+TP/(TP+FN); FP = false-alarm cluster count), and keep the **top-3 per F-metric** (printed for
+transparency). Two methods are then compared **top-1 × top-1 per F-metric** in the per-fall TP/FN and FP
+disagreement style: the F1 and F2 summaries are printed first, then the plots, each preceded by the full
+configs used and the caught/missed (or FP-raised) context. Per-fall plots show, per method, its **base**
+(drop) or **effective/weighted** (velocity/accel) anomaly threshold, the **predicted centroidZ**
+(velocity 1st-order, accel 2nd-order), the **pattern-window** start/end lines, and an acceleration
+overlay. Helpers (`fbeta`, `run_config`, `select_top_configs`, `cfg_label`, `cfg_full_label`,
+`effective_anomaly_thr`, `predicted_height`, `plot_compare_fall`, `compare_pair`, `report_tpfn`,
+`report_fp`, `print_top3`) and the `TOP_CONFIGS_BY_GAP` dict are defined in cell 31. All cells run at
+**gap ∈ [2, 3, 4]** (HVRAE only): every cell loops over the gaps and each gap is selected and compared
+**only against itself** (per-gap `TOP_CONFIGS_BY_GAP[gap]`; gap-keyed `config_results_*`), since both the
+extrapolation horizon and the TP window depend on the gap.
 
-- **A** — compute `centroidAz_history` and sanity-plot it against `centroidZ` on a known fall
-  (the negative-acceleration onset should precede the drop; a positive impact spike follows).
-- **B** — anomaly-threshold ROC comparing `drop` / weighted-velocity / accel-#1-only /
-  accel-#1+#2 at three gate levels, plus an `accel_thr` sweep defining `ACCEL_THR_LEVELS`
-  (`small/medium/large`).
-- **C** — per-GT-fall classifier (accel-only / mvp-only / both / neither) with TP/FP/FN.
-- **D** — milestone demo: first-detection frame for weighted-velocity vs accel, plus the
-  second-order predicted point.
-- **E** — per-fall TP/FN disagreement between **9 accel configs** (3 weightings × 3
-  `accel_thr`) and a **fixed** weighted-velocity baseline `(scale=3.5, power=1.0)`, with a
-  top-5-by-TPR/FP table and `best_thr = argmax(GT falls accel catches that velocity misses)`.
-- **F** — false-positive disagreement for the same configs, reusing E's operating points.
+- **Cells 31 / 32 — drop ↔ velocity** TP/FN and FP disagreement (top-1 × top-1 per F).
+- **Cell 33 (A)** — compute `centroidAz_history` (quadratic, `win=10`) and a locally-declared
+  `numeric_acceleration` (finite-difference of radar `centroidVz`, `win=10`); plot quadratic vs numeric
+  `Az` over 3 falls; select accel's top-3 for **both** Az sources; then compare **accel-quadratic ↔
+  accel-numeric** (TP/FN and FP, top-1 × top-1 per F).
+- **Cell 34 (B)** — anomaly-threshold ROC (drop / weighted-velocity / accel-#1-only / accel-#1+#2 at
+  three gate levels), complementary to the top-config comparisons.
+- **Cell 35 (C)** — per-GT-fall classifier (accel-only / mvp-only / both / neither) at each method's
+  F1-top-1 config, plus a velocity-vs-accel plot of an **accel-only** fall (skipped, with a note, when
+  there is none at that gap).
+- **Cell 36 (D)** — MVP-vs-accel demo on an **accel-only** fall at the F1-top-1 configs (skipped when none):
+  1st- and 2nd-order predicted heights and the 1st-/2nd-order **effective (weighted) anomaly thresholds**
+  (computed inline, illustration only — the detector is unchanged).
+- **Cells 37 / 38 (E/F) — accel ↔ velocity** TP/FN and FP disagreement (top-1 × top-1 per F), with
+  acceleration overlaid on the plots.
 
 ---
 
