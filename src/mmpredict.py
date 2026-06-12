@@ -839,7 +839,7 @@ class compute_metric_early_predict:
         self.prediction_gap = prediction_gap
         self.lower_bound = lower_bound
 
-    def detect_falls(self, loss_history, centroidZ_history, threshold, centroidZ_thr=0.6, method='drop', centroidVz_history=None, centroidAz_history=None, frame_duration=0.1, weighted=False, weight_scale=1.0, weight_power=1.0, accel_thr=None, g_clamp=9.8, accel_prev_buffer=5, accel_guard_thr=2.0):
+    def detect_falls(self, loss_history, centroidZ_history, threshold, centroidZ_thr=0.6, method='drop', centroidVz_history=None, centroidAz_history=None, frame_duration=0.1, weighted=False, weight_scale=1.0, weight_power=1.0, accel_thr=None, g_clamp=9.8, accel_prev_buffer=5, accel_guard_thr=2.0, az_scale=0.0, az_power=1.0):
         assert len(loss_history) == len(centroidZ_history), "ERROR: The length of loss history is different than the length of centroidZ history!"
         seq_len                 = len(loss_history)
         win_len                 = 10
@@ -887,6 +887,14 @@ class compute_metric_early_predict:
                 guard_ok = any(centroidAz_history[j] < -accel_guard_thr for j in range(guard_lo, end_win + 1))
                 if drop_ok and guard_ok:
                     detected_falls_idx.append((int(end_win), int(start_win)))
+            elif method == 'accel_weight_thr':
+                assert centroidVz_history is not None, "centroidVz_history required for method='accel_weight_thr'"
+                assert centroidAz_history is not None, "centroidAz_history required for method='accel_weight_thr'"
+                # candidate generation IDENTICAL to method='velocity' (1st-order Vz extrapolation);
+                # acceleration enters only via the weighted-anomaly threshold below.
+                estimated_Z = centroidZ_history[end_win] + centroidVz_history[end_win] * self.prediction_gap * frame_duration
+                if centroidZ_history[start_win] - estimated_Z >= centroidZ_dropthres:
+                    detected_falls_idx.append((int(end_win), int(start_win)))
             i += 1
 
 
@@ -903,15 +911,26 @@ class compute_metric_early_predict:
             detection_window_start = max(0, det - (win_len - 1) - detection_window_early_buffer)
             detection_window_end = det - (win_len - 1)
 
-            if weighted and method in ('velocity', 'accel', 'accel_guard_vel') and det_start_win is not None:
-                # Weighted anomaly check: lower effective threshold for larger drops
+            if weighted and method in ('velocity', 'accel', 'accel_guard_vel', 'accel_weight_thr') and det_start_win is not None:
+                # Weighted anomaly check: lower effective threshold for larger drops.
+                # method='accel_weight_thr' multiplies in an acceleration-severity factor (one value per
+                # detection): min Az over the detection pattern [det_start_win, det], g-normalized to [0,1].
                 Z_ref = centroidZ_history[det_start_win]
+                weight_az = 1.0
+                if method == 'accel_weight_thr':
+                    az_min = min(centroidAz_history[det_start_win:det + 1])
+                    if not np.isfinite(az_min):
+                        az_min = 0.0
+                    sev_az = min(1.0, max(0.0, -min(max(az_min, -g_clamp), 0.0) / g_clamp))
+                    weight_az = 1 + az_scale * (sev_az ** az_power)
                 passed = False
                 for j in range(detection_window_start, detection_window_end + 1):
                     if Z_ref > 0:
                         estimated_Z_j = centroidZ_history[j] + centroidVz_history[j] * self.prediction_gap * frame_duration
                         ratio = max(0, (Z_ref - estimated_Z_j) / Z_ref)
                         weight = 1 + weight_scale * (ratio ** weight_power)
+                        if method == 'accel_weight_thr':
+                            weight = weight * weight_az
                         effective_threshold = threshold / weight
                     else:
                         effective_threshold = threshold
@@ -2386,6 +2405,9 @@ F_SCALE_GRID = [1.0, 1.5, 3.5]
 F_POWER_GRID = [1.0, 2.0]
 F_ACCEL_GRID = [None, 2.0, 4.0, 6.0]
 F_GUARD_GRID = [1.0, 2.0, 3.0]
+# Fine grids: velocity's (scale, power) and accel_weight_thr's (az_scale, az_power).
+F_SCALE_GRID_FINE = [round(x, 1) for x in np.arange(0.0, 3.5, 0.2)]   # 0.0..3.4 (18 vals)
+F_POWER_GRID_FINE = [round(x, 1) for x in np.arange(1.0, 2.01, 0.1)]  # 1.0..2.0 (11 vals)
 
 
 def fbeta(tp, fp, fn, beta):
@@ -2405,9 +2427,12 @@ def run_config(loss_history, cfg, az_history=None):
     az_history overrides the acceleration source for method='accel' (default: global centroidAz_history)."""
     m = cfg['method']
     kwargs = dict(method=m, centroidZ_thr=cfg['centroidZ_thr'])
-    if m in ('velocity', 'accel', 'accel_guard_vel'):
+    if m in ('velocity', 'accel', 'accel_guard_vel', 'accel_weight_thr'):
         kwargs.update(centroidVz_history=centroidVz_history, weighted=True,
                       weight_scale=cfg['scale'], weight_power=cfg['power'])
+    if m == 'accel_weight_thr':
+        az = az_history if az_history is not None else centroidAz_history
+        kwargs.update(centroidAz_history=az, az_scale=cfg['az_scale'], az_power=cfg['az_power'])
     if m in ('accel', 'accel_guard_vel'):
         az = az_history if az_history is not None else centroidAz_history
         if m == 'accel':
@@ -2420,15 +2445,26 @@ def run_config(loss_history, cfg, az_history=None):
     return dets, tp, fp, fn
 
 
-def _config_grid(method):
+def _config_grid(method, vel_scale=None, vel_power=None):
     grid = []
+    # velocity and accel_weight_thr sweep the FINE grid; accel/accel_guard_vel stay coarse.
+    fine = method in ('velocity', 'accel_weight_thr')
+    sgrid = F_SCALE_GRID_FINE if fine else F_SCALE_GRID
+    pgrid = F_POWER_GRID_FINE if fine else F_POWER_GRID
     for a in F_ANOMALY_GRID:
         for cz in F_CZ_GRID:
             if method == 'drop':
                 grid.append({'method': 'drop', 'anomaly_thr': float(a), 'centroidZ_thr': float(cz)})
+            elif method == 'accel_weight_thr':
+                # velocity factor (scale, power) FIXED to velocity's best; accel factor swept on fine grid.
+                for azs in sgrid:
+                    for azp in pgrid:
+                        grid.append({'method': 'accel_weight_thr', 'anomaly_thr': float(a),
+                                     'centroidZ_thr': float(cz), 'scale': vel_scale, 'power': vel_power,
+                                     'az_scale': azs, 'az_power': azp})
             else:
-                for s in F_SCALE_GRID:
-                    for p in F_POWER_GRID:
+                for s in sgrid:
+                    for p in pgrid:
                         if method == 'velocity':
                             grid.append({'method': 'velocity', 'anomaly_thr': float(a),
                                          'centroidZ_thr': float(cz), 'scale': s, 'power': p})
@@ -2445,11 +2481,11 @@ def _config_grid(method):
     return grid
 
 
-def select_top_configs(method, loss_history, az_history=None, k=3):
+def select_top_configs(method, loss_history, az_history=None, k=3, vel_scale=None, vel_power=None):
     """Sweep a method's grid; return {'F1': [top-k], 'F2': [top-k]} (each cfg carries tp/fp/fn/F1/F2).
     Tie-break prefers the smaller anomaly_thr."""
     scored = []
-    for cfg in _config_grid(method):
+    for cfg in _config_grid(method, vel_scale=vel_scale, vel_power=vel_power):
         _, tp, fp, fn = run_config(loss_history, cfg, az_history=az_history)
         ntp, nfp, nfn = len(tp), len(fp), len(fn)
         scored.append(dict(cfg, tp=ntp, fp=nfp, fn=nfn,
@@ -2467,6 +2503,8 @@ def cfg_label(cfg):
         s += f",at={cfg['accel_thr']}"
     if cfg['method'] == 'accel_guard_vel':
         s += f",g={cfg['accel_guard_thr']},buf={cfg['accel_prev_buffer']}"
+    if cfg['method'] == 'accel_weight_thr':
+        s += f",sv={cfg['scale']},pv={cfg['power']},azs={cfg['az_scale']},azp={cfg['az_power']}"
     return s
 
 
@@ -2479,6 +2517,9 @@ def cfg_full_label(cfg):
         parts += [f"accel_thr={cfg['accel_thr']}"]
     if cfg['method'] == 'accel_guard_vel':
         parts += [f"accel_guard_thr={cfg['accel_guard_thr']}", f"accel_prev_buffer={cfg['accel_prev_buffer']}"]
+    if cfg['method'] == 'accel_weight_thr':
+        parts += [f"vel_scale={cfg['scale']}", f"vel_power={cfg['power']}",
+                  f"az_scale={cfg['az_scale']}", f"az_power={cfg['az_power']}"]
     return ", ".join(parts)
 
 
@@ -2501,6 +2542,13 @@ def effective_anomaly_thr(cfg, end_win, az_history=None):
         est += 0.5 * min(max(az, -9.8), 9.8) * t ** 2
     ratio = max(0.0, (Z_ref - est) / Z_ref)
     weight = 1 + cfg['scale'] * (ratio ** cfg['power'])
+    if cfg['method'] == 'accel_weight_thr':
+        azh = az_history if az_history is not None else centroidAz_history
+        az_min = min(azh[max(0, start_win):end_win + 1])
+        if not np.isfinite(az_min):
+            az_min = 0.0
+        sev_az = min(1.0, max(0.0, -min(max(az_min, -9.8), 0.0) / 9.8))
+        weight = weight * (1 + cfg['az_scale'] * (sev_az ** cfg['az_power']))
     return base / weight
 
 
@@ -2533,7 +2581,7 @@ def plot_compare_fall(center_frame, end_win, specs, fk, gt_label, title, save_pa
             ph = predicted_height(cfg, end_win, az)
             if ph is not None:
                 pred_pts.append((ph[0], ph[1], f"{sp['label']} predicted Z={ph[1]:.2f}m"))
-        if cfg['method'] in ('accel', 'accel_guard_vel'):
+        if cfg['method'] in ('accel', 'accel_guard_vel', 'accel_weight_thr'):
             accel_traces[f"{sp['label']} Az"] = ((az if az is not None else centroidAz_history), color)
     win_lines = [(start_win, "gray", "win start"), (end_win, "dimgray", "win end")]
     plot_fall_window(gt_frame=center_frame, centroidZ_history=centroidZ_history,
@@ -2924,4 +2972,216 @@ for gap in GAPS:
     report_tpfn(config_results_gv[gap], 'accel_guard_vel', centroidAz_history, 'purple',
                 'velocity', None, 'green')
     report_fp(config_results_gv[gap], 'accel_guard_vel', centroidAz_history, 'purple',
+              'velocity', None, 'green')
+
+
+# ----------------------------------------------------------------------------
+
+# Cell 40
+# =====================================================================================
+# P0 DIAGNOSTIC -- does per-point DOPPLER DISPERSION rise BEFORE the body hits the ground,
+# and does it separate fall-onset from VIGOROUS normal motion?
+#
+# This is the make-or-break check for the whole Doppler early-prediction thesis. It is
+# PURELY DIAGNOSTIC: it trains nothing and detects nothing. It uses only padding-immune
+# 2nd-moment features (per-frame VARIANCE / STD of Doppler); proposed_oversampling preserves
+# per-frame variance (see its asserts), so std computed on the cached (N,10,64,4) tensor
+# equals the real-cloud std -- NO change to load_bin is required.
+#
+# Index convention: everything is indexed like centroidZ_history / loss_history (index i ==
+# frame i). A future method='score' detector firing at index i is a TRUE POSITIVE for fall k
+# iff  i in [F_k - lower_bound, F_k - prediction_gap], i.e. BEFORE impact frame F_k. So we
+# test whether the dispersion feature is elevated on exactly those pre-impact indices,
+# relative to (vigorous) normal motion, while centroidZ is still high.
+# =====================================================================================
+
+# --- parameters (match the milestone-3 / accel cells: gap=2, lower_bound=5) ---
+p0_LOWER_BOUND    = 5
+p0_PREDICTION_GAP = 2
+p0_EVENT_WIN      = 25     # frames each side of impact for the trajectory plots
+p0_NORMAL_GUARD   = 25     # a "normal" index must be at least this far from any impact frame
+p0_VIG_PCTILE     = 66     # "vigorous normal" = normals above this percentile of bulk motion
+p0_DOP            = 3      # Doppler channel index in (delta_x, delta_y, z, Doppler)
+p0_SHOW_PER_FALL  = True   # render the per-fall trajectory grid (first p0_MAX_GRID falls)
+p0_MAX_GRID       = 9
+
+p0_data = np.array(inferencedata)                      # (N, 10, 64, 4)
+p0_N    = p0_data.shape[0]
+p0_cz   = np.asarray(centroidZ_history, dtype=float)   # height per index
+p0_F    = np.asarray(sorted(int(f) for f in gt_start_falls), dtype=int)  # impact frames
+p0_ong  = set(int(x) for x in gt_predict_frames)       # on-ground mask
+
+# --- padding-immune Doppler dispersion features (index-aligned to centroidZ_history) ---
+# per-frame std of Doppler over the 64 points (variance preserved by the oversampler).
+# p0_disp  = dispersion magnitude (mean over the pattern's 10 frames)
+# p0_slope = onset rate (OLS slope of per-frame std across the 10 frames) -- the EARLY signal
+p0_perframe_std = p0_data[:, :, :, p0_DOP].std(axis=2)              # (N, 10)
+p0_disp         = p0_perframe_std.mean(axis=1)                      # (N,)
+p0_tc           = np.arange(p0_perframe_std.shape[1]) - (p0_perframe_std.shape[1] - 1) / 2.0
+p0_slope        = (p0_perframe_std * p0_tc).sum(axis=1) / (p0_tc ** 2).sum()
+p0_bulk         = np.abs(p0_data[:, :, :, p0_DOP]).mean(axis=(1, 2))   # bulk-motion proxy
+
+# --- group index sets (all in the centroidZ_history index space) ---
+p0_pre = sorted({i for f in p0_F
+                 for i in range(int(f) - p0_LOWER_BOUND, int(f) - p0_PREDICTION_GAP + 1)
+                 if 0 <= i < p0_N})
+p0_near = np.zeros(p0_N, dtype=bool)
+for f in p0_F:
+    p0_near[max(0, int(f) - p0_NORMAL_GUARD): min(p0_N, int(f) + p0_NORMAL_GUARD + 1)] = True
+p0_norm = np.array([i for i in range(p0_N) if not p0_near[i] and i not in p0_ong], dtype=int)
+p0_pre  = np.array(p0_pre, dtype=int)
+p0_ongi = np.array(sorted(i for i in p0_ong if 0 <= i < p0_N), dtype=int)
+p0_cut  = np.percentile(p0_bulk[p0_norm], p0_VIG_PCTILE)
+p0_vig  = p0_norm[p0_bulk[p0_norm] >= p0_cut]
+
+# --- rank-based AUC (Mann-Whitney), pure numpy with tie averaging ---
+def p0_avg_ranks(v):
+    v = np.asarray(v, float); order = np.argsort(v, kind='mergesort'); sv = v[order]
+    raw = np.arange(1, len(v) + 1, dtype=float); avg = raw.copy(); s = 0
+    for k in range(1, len(v) + 1):
+        if k == len(v) or sv[k] != sv[s]:
+            avg[s:k] = raw[s:k].mean(); s = k
+    r = np.empty(len(v), float); r[order] = avg; return r
+
+def p0_auc(pos, neg):
+    pos = np.asarray(pos, float); neg = np.asarray(neg, float)
+    if len(pos) == 0 or len(neg) == 0:
+        return float('nan')
+    r = p0_avg_ranks(np.concatenate([pos, neg]))
+    return (r[:len(pos)].sum() - len(pos) * (len(pos) + 1) / 2.0) / (len(pos) * len(neg))
+
+def p0_cohen_d(a, b):
+    a = np.asarray(a, float); b = np.asarray(b, float)
+    sp = np.sqrt(((len(a) - 1) * a.var(ddof=1) + (len(b) - 1) * b.var(ddof=1)) / (len(a) + len(b) - 2))
+    return (a.mean() - b.mean()) / sp if sp > 0 else float('nan')
+
+# --- headline numbers ---
+print("=" * 80)
+print("P0 DIAGNOSTIC  |  Doppler dispersion as an EARLY (pre-impact) fall signal")
+print("=" * 80)
+print(f"falls={len(p0_F)}  pre-impact idx={len(p0_pre)}  on-ground idx={len(p0_ongi)}  "
+      f"normal idx={len(p0_norm)}  vigorous-normal idx={len(p0_vig)}")
+print(f"pre-impact window = [F-{p0_LOWER_BOUND}, F-{p0_PREDICTION_GAP}]  "
+      f"(lead-time {p0_PREDICTION_GAP}..{p0_LOWER_BOUND} frames before impact)")
+print("-" * 80)
+for p0_name, p0_feat in [("disp (magnitude)", p0_disp), ("disp_slope (onset rate)", p0_slope)]:
+    p0_a_vig = p0_auc(p0_feat[p0_pre], p0_feat[p0_vig])
+    p0_a_all = p0_auc(p0_feat[p0_pre], p0_feat[p0_norm])
+    p0_d_vig = p0_cohen_d(p0_feat[p0_pre], p0_feat[p0_vig])
+    print(f"{p0_name:24s}  AUC(pre vs vigorous-normal)={p0_a_vig:.3f}   "
+          f"AUC(pre vs all-normal)={p0_a_all:.3f}   Cohen_d(vs vig)={p0_d_vig:+.2f}")
+print("-" * 80)
+p0_cz_pre = float(np.nanmean(p0_cz[p0_pre])); p0_cz_ong = float(np.nanmean(p0_cz[p0_ongi]))
+print(f"mean centroidZ: pre-impact={p0_cz_pre:.3f} m   on-ground={p0_cz_ong:.3f} m   "
+      f"(pre-impact should still be ~upright if the signal is genuinely EARLY)")
+p0_head = p0_auc(p0_disp[p0_pre], p0_disp[p0_vig])
+if p0_head >= 0.70:
+    p0_verdict = "STRONG -- thesis supported; proceed to method='score' + logistic onset model"
+elif p0_head >= 0.60:
+    p0_verdict = "MODERATE/WEAK -- signal exists but marginal; expect limited gains"
+else:
+    p0_verdict = "NO pre-impact separation -- Doppler dispersion does NOT lead the drop; reconsider"
+print(f"VERDICT (disp, pre vs vigorous-normal AUC={p0_head:.3f}):  {p0_verdict}")
+print("=" * 80)
+
+# --- plot 1: event-aligned average trajectory (the make-or-break visual) ---
+p0_off = np.arange(-p0_EVENT_WIN, p0_EVENT_WIN + 1)
+p0_dm = np.full((len(p0_F), len(p0_off)), np.nan); p0_zm = np.full_like(p0_dm, np.nan)
+for p0_r, f in enumerate(p0_F):
+    p0_idx = int(f) + p0_off; p0_ok = (p0_idx >= 0) & (p0_idx < p0_N)
+    p0_dm[p0_r, p0_ok] = p0_disp[p0_idx[p0_ok]]; p0_zm[p0_r, p0_ok] = p0_cz[p0_idx[p0_ok]]
+p0_dmu = np.nanmean(p0_dm, 0); p0_dsd = np.nanstd(p0_dm, 0); p0_zmu = np.nanmean(p0_zm, 0)
+fig, axL = plt.subplots(figsize=(11, 4))
+axL.set_xlabel("frames from impact (0 = body hits ground)")
+axL.set_ylabel("centroidZ (m)", color="k")
+axL.plot(p0_off, p0_zmu, "k-", lw=2, label="centroidZ (mean)")
+axL.axvspan(-p0_LOWER_BOUND, -p0_PREDICTION_GAP, color="orange", alpha=0.18, label="pre-impact TP window")
+axL.axvline(0, color="red", ls="--", lw=1.5, label="impact")
+axL.tick_params(axis="y", labelcolor="k")
+axR = axL.twinx(); axR.set_ylabel("Doppler dispersion std(D)  (mean +/- sd)", color="b")
+axR.plot(p0_off, p0_dmu, "b-", lw=2)
+axR.fill_between(p0_off, p0_dmu - p0_dsd, p0_dmu + p0_dsd, color="b", alpha=0.15)
+axR.tick_params(axis="y", labelcolor="b")
+axL.set_title("P0: event-aligned mean -- does Doppler dispersion rise while centroidZ is still high?")
+axL.legend(loc="upper left", fontsize=8)
+plt.tight_layout(); plt.show()
+
+# --- plot 2: dispersion distribution by group ---
+p0_groups = [("normal", p0_disp[p0_norm]), ("vigorous\nnormal", p0_disp[p0_vig]),
+             ("pre-impact", p0_disp[p0_pre]), ("on-ground", p0_disp[p0_ongi])]
+plt.figure(figsize=(8, 4))
+plt.boxplot([g for _, g in p0_groups], labels=[n for n, _ in p0_groups], showfliers=False)
+plt.ylabel("Doppler dispersion std(D)")
+plt.title("P0: dispersion by group -- pre-impact should sit ABOVE (vigorous) normal")
+plt.tight_layout(); plt.show()
+
+# --- plot 3 (optional): per-fall trajectories ---
+if p0_SHOW_PER_FALL and len(p0_F) > 0:
+    p0_n = min(p0_MAX_GRID, len(p0_F)); p0_nc = 3; p0_nr = int(np.ceil(p0_n / p0_nc))
+    fig, p0_axes = plt.subplots(p0_nr, p0_nc, figsize=(4 * p0_nc, 2.6 * p0_nr), squeeze=False)
+    for k in range(p0_nr * p0_nc):
+        ax = p0_axes[k // p0_nc][k % p0_nc]
+        if k >= p0_n:
+            ax.axis("off"); continue
+        f = int(p0_F[k]); lo = max(0, f - p0_EVENT_WIN); hi = min(p0_N, f + p0_EVENT_WIN + 1)
+        fr = np.arange(lo, hi)
+        ax.plot(fr, p0_cz[lo:hi], "k-", lw=1.5)
+        ax.axvspan(f - p0_LOWER_BOUND, f - p0_PREDICTION_GAP, color="orange", alpha=0.18)
+        ax.axvline(f, color="red", ls="--", lw=1)
+        axr = ax.twinx(); axr.plot(fr, p0_disp[lo:hi], "b-", lw=1.2)
+        ax.set_title(f"fall {k+1} (impact {f})", fontsize=8)
+        ax.tick_params(labelsize=7); axr.tick_params(labelsize=7, labelcolor="b")
+    fig.suptitle("P0: per-fall  centroidZ (black) vs Doppler dispersion (blue);  "
+                 "orange = pre-impact window, red = impact", fontsize=10)
+    plt.tight_layout(); plt.show()
+
+# ----------------------------------------------------------------------------
+
+# Cell 41
+# --- Cell 41 (H): accel_weight_thr <-> velocity comparison (top-1 x top-1 per F; gap in [2,3,4], HVRAE) ---
+# accel_weight_thr = velocity (1st-order) detection + a weighted-anomaly threshold that MULTIPLIES velocity's
+# drop-ratio weight by an acceleration-severity weight (1 + az_scale * sev_az**az_power), where
+#   sev_az = clip(-clip(min(Az[start_win:end_win+1]), -g, 0)/g, 0, 1)   (min Az over the detection pattern).
+# Velocity factor (scale, power) is FIXED to the velocity method's best config for that F-metric; the accel
+# factor (az_scale, az_power) is swept on the fine grid. az_scale=0 -> reduces to the best velocity weight.
+# Requires TOP_CONFIGS_BY_GAP['velocity'] (cell 31) and centroidAz_history (cell 33). Does NOT touch cell 40.
+config_results_awt = {}       # gap -> accel_weight_thr <-> velocity results
+for gap in GAPS:
+    prediction_gap = gap
+    calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+    print(f"\n################  GAP = {gap}  ################")
+
+    # --- Az-window diagnostic: does a fall-like (downward) Az land in the weighted-anomaly's reach? ---
+    # A TP-eligible detection has det in [F-lower_bound, F-prediction_gap]; its severity reads
+    # min(Az) over [det-9, det]; across those det that is min(Az[F-lower_bound-9 : F-prediction_gap+1]).
+    n_fall_like = 0
+    for F in [int(f) for f in gt_start_falls]:
+        lo = max(0, F - 5 - 9); hi = min(len(centroidAz_history), F - gap + 1)
+        if hi <= lo:
+            continue
+        amin = min(centroidAz_history[lo:hi])
+        sev = min(1.0, max(0.0, -min(max(amin, -9.8), 0.0) / 9.8))
+        if sev >= 0.2:
+            n_fall_like += 1
+    print(f"  Az-window diagnostic: {n_fall_like}/{len(gt_start_falls)} GT falls show a fall-like trough "
+          f"(sev_az >= 0.2) within the weighted-anomaly window — if low, accel can't help by construction.")
+
+    # --- select accel_weight_thr top-3 per F-metric; velocity factor = velocity's best for that metric ---
+    vel_top = TOP_CONFIGS_BY_GAP[gap]['velocity']
+    awt = {}
+    for fk in ('F1', 'F2'):
+        vb = vel_top[fk][0]
+        sel = select_top_configs('accel_weight_thr', HVRAE_loss_history, az_history=centroidAz_history,
+                                 vel_scale=vb['scale'], vel_power=vb['power'])
+        awt[fk] = sel[fk]
+    TOP_CONFIGS_BY_GAP[gap]['accel_weight_thr'] = awt
+    print_top3('accel_weight_thr', awt)
+    print_top3('velocity', vel_top)
+
+    config_results_awt[gap] = compare_pair(
+        'accel_weight_thr', awt, centroidAz_history,
+        'velocity', vel_top, None)
+    report_tpfn(config_results_awt[gap], 'accel_weight_thr', centroidAz_history, 'teal',
+                'velocity', None, 'green')
+    report_fp(config_results_awt[gap], 'accel_weight_thr', centroidAz_history, 'teal',
               'velocity', None, 'green')

@@ -91,6 +91,31 @@ goes sharply negative) while keeping the same true falls — higher precision/F1
 Nesting: if the guard passes at every frame it is identical to `velocity`; if it never passes it
 emits nothing.
 
+### Threshold-weighting variant (`method='accel_weight_thr'`)
+
+The deferred "#3" idea, now implemented: keep the **velocity (1st-order) detector unchanged** and use
+acceleration only to **dynamically lower the anomaly threshold**, the same way velocity's weighted-anomaly
+block already does — but driven by acceleration severity. The effective threshold is the **product** of
+velocity's drop-ratio weight and an acceleration-severity weight:
+
+```
+az_min  = min( Az[j]  for j in [start_win .. end_win] )       # strongest downward Az over the detection pattern
+sev_az  = clip( −clip(az_min, −g_clamp, 0) / g_clamp , 0, 1 ) # free-fall → 1, any non-downward Az → 0
+weight  = (1 + scale_v·ratio_vel_j^power_v) · (1 + scale_a·sev_az^power_a)
+eff_thr = anomaly_thr / weight                                 # per j, over the same anomaly window velocity uses
+```
+
+- `Az` enters as a **single value per detection** — `min Az` over the detection pattern `[start_win, end_win]`
+  — read over the same previous frames velocity's weighted block iterates.
+- The **velocity factor** `(scale_v, power_v)` is **fixed to the velocity method's best config** (per
+  F-metric); the **accel factor** `(scale_a, power_a)` = `az_scale`/`az_power` is **swept** on the fine grid.
+- `az_scale = 0` (or no downward `Az`) → accel factor = 1 → reduces to the best-velocity weight (nested,
+  zero-regression). When a fall approaches free-fall (`az_min ≈ −g`) the bar is lowered further only where a
+  predicted drop **and** a downward acceleration co-occur — the joint fall signature controlled descents lack.
+- **Caveat:** the anomaly window precedes the drop, so if a fall's free-fall `Az` trough does not land inside
+  `[start_win, end_win]` the weight stays ≈1 and the method collapses to velocity. Cell 41 prints a per-fall
+  `min(Az)`-over-window diagnostic to check this empirically before trusting the F1/F2 A/B.
+
 ---
 
 ## Estimating acceleration: causal quadratic fit
@@ -123,9 +148,13 @@ no noise-model tuning.
 - **`detect_falls(..., method='accel_guard_vel', accel_prev_buffer=5, accel_guard_thr=2.0)`** — the
   guard-rail variant: velocity 1st-order extrapolation **plus** the `Az < −accel_guard_thr` veto over
   the last `accel_prev_buffer` frames. Weighted exactly like `velocity`.
+- **`detect_falls(..., method='accel_weight_thr', az_scale=0.0, az_power=1.0)`** — the threshold-weighting
+  variant: velocity 1st-order candidates; the weighted-anomaly threshold is multiplied by the
+  acceleration-severity factor `1 + az_scale·sev_az^az_power` (severity from `min Az` over the detection
+  pattern). The velocity factor reuses `weight_scale`/`weight_power`.
 - **Weighted anomaly** — the existing weighted-threshold branch now applies to
-  `method in ('velocity', 'accel', 'accel_guard_vel')`, reusing the *same* drop-ratio weight. (An
-  acceleration-aware *severity* term in the weight is intentionally deferred — see below.)
+  `method in ('velocity', 'accel', 'accel_guard_vel', 'accel_weight_thr')`, reusing the *same* drop-ratio
+  weight (and, for `accel_weight_thr`, multiplying in the acceleration-severity factor).
 - **`cal_roc_anomaly` / `cal_roc_centroid`** — forward `centroidAz_history`, `accel_thr`,
   `g_clamp`, `accel_prev_buffer`, `accel_guard_thr` to `detect_falls`.
 
@@ -138,6 +167,8 @@ no noise-model tuning.
 | `g_clamp` | clamp on `|Az|` used in the extrapolation (free-fall bound) | `9.8` |
 | `accel_prev_buffer` | `accel_guard_vel` guard window length (frames, incl. `end_win`) | `5` |
 | `accel_guard_thr` | `accel_guard_vel` veto threshold; some frame in the window must have `Az < −accel_guard_thr` | `2.0` |
+| `az_scale` | `accel_weight_thr` accel-factor scale (swept on the fine grid; `0` → velocity weight) | `0.0` |
+| `az_power` | `accel_weight_thr` accel-factor exponent on `sev_az` | `1.0` |
 | `win` | quadratic-fit window length (in `quadratic_acceleration`) | `5` (notebook uses `10`) |
 
 ---
@@ -147,7 +178,8 @@ no noise-model tuning.
 Comparisons use **F-score-based config selection**. For each method (`drop`, `velocity`, `accel`,
 `accel_guard_vel`) we sweep its config grid — `drop`: {`anomaly_thr`, `centroidZ_thr`}; `velocity`: +
 {`scale`, `power`}; `accel`: + {`accel_thr`}; `accel_guard_vel`: velocity grid + {`accel_guard_thr`}
-(with `accel_prev_buffer`=5 fixed) — score every config by **F1** and **F2** (precision = TP/(TP+FP), recall =
+(with `accel_prev_buffer`=5 fixed); `accel_weight_thr`: velocity grid + {`az_scale`, `az_power`} with the
+velocity factor fixed to velocity's best — score every config by **F1** and **F2** (precision = TP/(TP+FP), recall =
 TP/(TP+FN); FP = false-alarm cluster count), and keep the **top-3 per F-metric** (printed for
 transparency). Two methods are then compared **top-1 × top-1 per F-metric** in the per-fall TP/FN and FP
 disagreement style: the F1 and F2 summaries are printed first, then the plots, each preceded by the full
@@ -179,14 +211,16 @@ extrapolation horizon and the TP window depend on the gap.
 - **Cell 39 (G) — accel_guard_vel ↔ velocity** TP/FN and FP disagreement (top-1 × top-1 per F), per
   gap. The guard grid sweeps `accel_guard_thr ∈ {1,2,3}` (`accel_prev_buffer`=5) on top of velocity's
   grid; the point is to show the guard cutting velocity's false-alarm clusters at equal recall.
+- **Cell 41 (H) — accel_weight_thr ↔ velocity** TP/FN and FP disagreement (top-1 × top-1 per F), per gap.
+  `velocity` and `accel_weight_thr` use the **fine** grid (`scale 0.0–3.4 / 0.2`, `power 1.0–2.0 / 0.1`);
+  the accel factor (`az_scale`, `az_power`) is swept while the velocity factor is fixed to velocity's best.
+  Includes a per-fall `min(Az)`-over-window diagnostic (does the free-fall trough land inside the weight's
+  reach?). `accel`/`accel_guard_vel` keep the coarse grid.
 
 ---
 
 ## Deferred (future work)
 
-- **Acceleration-aware anomaly severity (#3):** make the weighted-anomaly threshold a function
-  of acceleration severity (not just the drop ratio). Currently `accel` reuses the velocity
-  drop-ratio weight unchanged.
 - **Lead-time / earliness metric:** report, per true positive, the number of frames before the
   ground-truth hit-ground frame, to quantify "how early" each method predicts.
 - **Kalman-filter `Az` estimator:** online, fuses `centroidZ` + radar `Vz`, provides
