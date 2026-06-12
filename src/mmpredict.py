@@ -18,6 +18,7 @@ os.environ["TF_USE_LEGACY_KERAS"] = "1"
 # ----------------------------------------------------------------------------
 
 # Cell 3
+# ===== SETUP: imports + classes (data_preproc, autoencoder_mdl, compute_metric, compute_metric_early_predict) + numerical_velocity / quadratic_acceleration =====
 # Author: Feng Jin. Contact info: fengjin@email.arizona.edu
 import argparse, os
 import matplotlib.pyplot as plt
@@ -1024,6 +1025,7 @@ class compute_metric_early_predict:
 # ----------------------------------------------------------------------------
 
 # Cell 5
+# ===== SETUP: project_path + plotting/cluster helpers (plot_fall_window, cluster_detections, cluster_overlaps, local_maxima_top_n) =====
 # project_path = '/Users/idoyanay/projects/personal_projects/mmpredict/'
 project_path = '/content/drive/MyDrive/mmpredict/'
 
@@ -1201,6 +1203,7 @@ def local_maxima_top_n(numbers, n=4, window=15):
 # ----------------------------------------------------------------------------
 
 # Cell 6
+# ===== SECTION: DS1 illustration (4 falls) — prereqs: SETUP imports/classes =====
 # Load inference dataset and the ground truth timesheet
 inferencedata_file_falls                      = project_path + 'data/DS1/DS1_4falls'
 inferencedata_falls, centroidZ_history_falls, centroidVz_history_falls = data_preproc().load_bin(inferencedata_file_falls + '.npy', fortrain=False)
@@ -1311,6 +1314,7 @@ for fi, gt_hit in enumerate(gt_start_falls_ds1):
 # ----------------------------------------------------------------------------
 
 # Cell 8
+# ===== SETUP: DS2 data, model inference & signals (shared by all sections) =====
 # Load inference dataset and the ground truth timesheet
 inferencedata_file                      = project_path + 'data/DS2/DS2'
 inferencedata, centroidZ_history, centroidVz_history = data_preproc().load_bin(inferencedata_file + '.npy', fortrain=False)
@@ -1326,6 +1330,9 @@ model                                   = autoencoder_mdl(model_dir = project_pa
 HVRAE_loss_history                       = model.HVRAE_predict(inferencedata)
 HVRAE_SL_loss_history                    = model.HVRAE_SL_predict(inferencedata)
 RAE_loss_history                        = model.RAE_predict(inferencedata)
+
+# Acceleration signal (shared by all accel sections; quadratic_acceleration from the helpers cell).
+centroidAz_history                      = quadratic_acceleration(centroidZ_history, win=10)
 
 
 
@@ -1436,9 +1443,14 @@ gt_start_falls = np.array(sorted(gt_start_falls))
 np.savetxt(project_path + 'data/DS2/DS2_START_FALLS.csv', gt_start_falls, fmt='%d', delimiter=',')
 print(f"DS2_START_FALLS: {len(gt_start_falls)} falls, saved to data/DS2/DS2_START_FALLS.csv")
 
+# Fall-region mask used by the causal evaluator (was created in cell 13; moved here so every
+# section can use it). gt_falls_predict_idx is built in cell 9.
+gt_predict_frames = set(int(x) for x in gt_falls_predict_idx)
+
 # ----------------------------------------------------------------------------
 
 # Cell 11
+# ===== SECTION: base post-hoc ROC (compute_metric, 3 models) — prereqs: SETUP (cells 1-10) =====
 # For performace evaluation
 calculator                              = compute_metric()
 HVRAE_tpr, HVRAE_fp_total                 = calculator.cal_roc(HVRAE_loss_history, centroidZ_history, gt_falls_idx)
@@ -1495,8 +1507,8 @@ for fi, gt_hit in enumerate(gt_start_falls):
 # ----------------------------------------------------------------------------
 
 # Cell 13
-# Early prediction evaluation on DS2
-gt_predict_frames = set(np.loadtxt(project_path + 'data/DS2/DS2_PREDICT.csv', dtype=int))
+# ===== SECTION: early-predict ROC sweeps (3 models) — prereqs: SETUP (cells 1-10) =====
+# Early prediction evaluation on DS2 (gt_predict_frames comes from SETUP / cell 10).
 # gt_start_falls = set(np.loadtxt(project_path + 'data/DS2/DS2_START_FALLS.csv', dtype=int))
 for gap in [1, 2, 3]:
     calculator = compute_metric_early_predict(prediction_gap=gap)
@@ -1868,6 +1880,7 @@ plt.show()
 # ----------------------------------------------------------------------------
 
 # Cell 21
+# ===== SECTION: milestone-3 demo (fall classifier + first-detection) — prereqs: SETUP (cells 1-10) =====
 # --- Milestone 3 Demo: Fall Classifier (comment out after first run) ---
 demo_gap = 2
 
@@ -2111,6 +2124,7 @@ for gap in [1, 2, 3]:
 # ----------------------------------------------------------------------------
 
 # Cell 25
+# ===== SECTION: signal overview plots — prereqs: SETUP (cells 1-10) =====
 # --- Fall signal overview (single GT fall) ---
 fall_idx = 0  # which GT fall to visualize
 gt_hit = int(gt_start_falls[fall_idx])
@@ -2230,6 +2244,7 @@ print("------------------")
 # ----------------------------------------------------------------------------
 
 # Cell 28
+# ===== SECTION: HVRAE vs HVRAE_SL debug — prereqs: SETUP (cells 1-10) =====
 # --- Debug: GT falls missed by HVRAE but caught by HVRAE_SL ---
 # Run detection at fixed thresholds for both models, compute TP/FP/FN,
 # then find GT falls that HVRAE misses (FN) but HVRAE_SL catches (TP).
@@ -2388,13 +2403,11 @@ for ci, cluster in enumerate(hvrae_sl_only_fp):
 # ----------------------------------------------------------------------------
 
 # Cell 31
-# --- Cell 31: shared comparison toolkit + drop <-> velocity comparison (gap in [2,3,4], HVRAE) ---
-# For each method we sweep its config grid, score every config by F1 and F2, and keep the top-3
-# per F-metric (printed for transparency). Methods are then compared TOP-1 x TOP-1 per F-metric
-# in a per-fall TP/FN disagreement style. This cell defines the toolkit (fbeta / run_config /
-# select_top_configs / cfg_label / cfg_full_label / effective_anomaly_thr / predicted_height /
-# plot_compare_fall / compare_pair / report_tpfn / report_fp / print_top3 / TOP_CONFIGS) reused by
-# cells 32, 33, 35, 36, 37, 38 — run it before them.
+# ===== SETUP: comparison toolkit (run after the data setup; required by every comparison section) =====
+# Defines the F-score comparison toolkit + the lazily-filled TOP_CONFIGS_BY_GAP cache and
+# ensure_selected(method, gap), which selects+caches a method's top configs on demand. Because of
+# that cache, each comparison SECTION below is self-contained: it only needs this cell + the data
+# setup (cells 1-10), never another section.
 GAPS = [2, 3, 4]
 win_len = 10
 
@@ -2665,6 +2678,38 @@ def print_top3(method, top_configs=None):
                   f"F1={c['F1']:.3f} F2={c['F2']:.3f}")
 
 
+TOP_CONFIGS_BY_GAP = {}      # gap -> {method -> {'F1':[...], 'F2':[...]}}; filled lazily by ensure_selected
+
+
+def ensure_selected(method, gap):
+    """Select + cache TOP_CONFIGS_BY_GAP[gap][method] (top-3 by F1 and F2) on demand, and set the
+    global calc/prediction_gap to `gap` so the caller's compare_pair/report use the right gap. For
+    'accel_weight_thr' the velocity factor is fixed to velocity's per-F-metric best (selected first).
+    Lets each comparison section run standalone after SETUP; velocity (or any repeated method) is
+    computed once and reused across whichever sections you run."""
+    global calc, prediction_gap
+    prediction_gap = gap
+    calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+    g = TOP_CONFIGS_BY_GAP.setdefault(gap, {})
+    if method in g:
+        return g[method]
+    if method == 'accel_weight_thr':
+        velo = ensure_selected('velocity', gap)
+        prediction_gap = gap
+        calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+        awt = {}
+        for fk in ('F1', 'F2'):
+            vb = velo[fk][0]
+            sel = select_top_configs('accel_weight_thr', HVRAE_loss_history, az_history=centroidAz_history,
+                                     vel_scale=vb['scale'], vel_power=vb['power'])
+            awt[fk] = sel[fk]
+        g[method] = awt
+    else:
+        az = centroidAz_history if method in ('accel', 'accel_guard_vel') else None
+        g[method] = select_top_configs(method, HVRAE_loss_history, az_history=az)
+    return g[method]
+
+
 # ---- Legend (printed once) ----
 print("=" * 78)
 print("LEGEND  config fields:  a=anomaly_thr  cz=centroidZ_thr  s=scale  p=power  at=accel_thr  g=accel_guard_thr  buf=accel_prev_buffer")
@@ -2673,42 +2718,40 @@ print("        F1/F2:          F-beta (precision=TP/(TP+FP), recall=TP/(TP+FN); 
 print("        comparison:     each method's top-1 config (by F1, then by F2) is compared head-to-head")
 print("=" * 78)
 
-# ---- Per gap: select drop/velocity top-3 and compare drop <-> velocity (top1 x top1) ----
-TOP_CONFIGS_BY_GAP = {}      # gap -> {method -> {'F1':[...], 'F2':[...]}}
-config_results_dv = {}       # gap -> drop<->velocity results (reused by cell 32)
+# ----------------------------------------------------------------------------
+
+# Cell 32
+# ===== SECTION: drop <-> velocity (TP/FN) — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
+# Self-contained: selects (and caches) the methods it needs via ensure_selected; depends on no other section.
+config_results_dv = {}
 for gap in GAPS:
-    prediction_gap = gap
-    calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+    velo = ensure_selected('velocity', gap)
+    drp = ensure_selected('drop', gap)
     print(f"\n################  GAP = {gap}  ################")
-    print("Selecting top-3 configs by F1/F2 (sweeping drop + velocity grids)...")
-    tc = {'drop': select_top_configs('drop', HVRAE_loss_history),
-          'velocity': select_top_configs('velocity', HVRAE_loss_history)}
-    TOP_CONFIGS_BY_GAP[gap] = tc
-    print_top3('drop', tc['drop'])
-    print_top3('velocity', tc['velocity'])
-    config_results_dv[gap] = compare_pair('drop', tc['drop'], None, 'velocity', tc['velocity'], None)
+    print_top3('drop', drp)
+    print_top3('velocity', velo)
+    config_results_dv[gap] = compare_pair('drop', drp, None, 'velocity', velo, None)
     report_tpfn(config_results_dv[gap], 'drop', None, 'blue', 'velocity', None, 'green')
 
 
 # ----------------------------------------------------------------------------
 
-# Cell 32
-# --- Cell 32: drop <-> velocity FP disagreement (gap in [2,3,4]; reuses config_results_dv from cell 31) ---
-# F1 then F2 FP summaries first, then all FP plots (each preceded by the used configs).
+# Cell 33
+# ===== SECTION: drop <-> velocity (FP) — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
+# Self-contained: re-derives the comparison via ensure_selected (does not depend on the TP/FN cell).
 for gap in GAPS:
-    prediction_gap = gap
-    calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+    velo = ensure_selected('velocity', gap)
+    drp = ensure_selected('drop', gap)
     print(f"\n################  GAP = {gap}  ################")
-    report_fp(config_results_dv[gap], 'drop', None, 'blue', 'velocity', None, 'green')
+    res = compare_pair('drop', drp, None, 'velocity', velo, None)
+    report_fp(res, 'drop', None, 'blue', 'velocity', None, 'green')
 
 
 # ----------------------------------------------------------------------------
 
-# Cell 33
-# --- Cell 33 (A): quadratic vs numeric acceleration — sanity plot + F1/F2 comparison (gap in [2,3,4]) ---
-# numeric_acceleration is declared HERE (local to this cell) so no previous cell is changed. It is the
-# finite-difference of the radar-reported centroidVz (sensor-velocity-derived), in m/s^2 — a contrast
-# to the position-derived quadratic-fit Az that drives detection.
+# Cell 34
+# ===== SECTION: accel quadratic-Az vs numeric-Az — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
+# numeric_acceleration is declared HERE (local); the quadratic centroidAz_history comes from SETUP (cell 8).
 def numeric_acceleration(velocity_history, win=10):
     """Causal Az (m/s^2) from a backward linear fit of a velocity series (finite-difference).
     At index i, slope of a line fit to velocity_history[i-win+1:i+1] divided by dt=0.1.
@@ -2726,11 +2769,9 @@ def numeric_acceleration(velocity_history, win=10):
         az[i] = np.polyfit(tau, seg, 1)[0] / dt  # (m/s)/frame -> m/s^2
     return az
 
-# Detection signal: quadratic-fit Az over a 10-frame window (matches the 1 s motion pattern).
-centroidAz_history = quadratic_acceleration(centroidZ_history, win=10)
 centroidAz_numeric = numeric_acceleration(centroidVz_history, win=10)
 
-# Sanity: 3 falls, quadratic vs numeric Az on one axis (+ centroidZ for reference).
+# Sanity: 3 falls, quadratic (setup) vs numeric Az on one axis (+ centroidZ for reference).
 demo_falls = [int(gt_start_falls[k]) for k in range(min(3, len(gt_start_falls)))]
 for gt_hit in demo_falls:
     lo = max(0, gt_hit - 25); hi = min(len(centroidZ_history), gt_hit + 26)
@@ -2748,19 +2789,16 @@ for gt_hit in demo_falls:
     plt.title(f"Acceleration: quadratic vs numeric (GT fall {gt_hit})")
     plt.tight_layout(); plt.show()
 
-# ---- Per gap: select accel top-3 for quadratic & numeric Az, then compare them ----
-config_results_qn = {}       # gap -> accel-quad <-> accel-numeric results
+# ---- Per gap: accel-quad (ensure_selected, cached) vs accel-numeric (own selection) ----
+config_results_qn = {}
 for gap in GAPS:
-    prediction_gap = gap
-    calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+    quad = ensure_selected('accel', gap)   # sets calc/prediction_gap=gap; caches the quadratic-Az accel top
+    numeric = select_top_configs('accel', HVRAE_loss_history, az_history=centroidAz_numeric)
     print(f"\n################  GAP = {gap}  ################")
-    print("Selecting top-3 accel configs by F1/F2 for quadratic and numeric Az...")
-    TOP_CONFIGS_BY_GAP[gap]['accel'] = select_top_configs('accel', HVRAE_loss_history, az_history=centroidAz_history)
-    accel_numeric_top = select_top_configs('accel', HVRAE_loss_history, az_history=centroidAz_numeric)
-    print_top3('accel (quadratic Az)', TOP_CONFIGS_BY_GAP[gap]['accel'])
-    print_top3('accel (numeric Az)', accel_numeric_top)
-    config_results_qn[gap] = compare_pair('accel-quad', TOP_CONFIGS_BY_GAP[gap]['accel'], centroidAz_history,
-                                          'accel-numeric', accel_numeric_top, centroidAz_numeric)
+    print_top3('accel (quadratic Az)', quad)
+    print_top3('accel (numeric Az)', numeric)
+    config_results_qn[gap] = compare_pair('accel-quad', quad, centroidAz_history,
+                                          'accel-numeric', numeric, centroidAz_numeric)
     report_tpfn(config_results_qn[gap], 'accel-quad', centroidAz_history, 'green',
                 'accel-numeric', centroidAz_numeric, 'darkorange')
     report_fp(config_results_qn[gap], 'accel-quad', centroidAz_history, 'green',
@@ -2769,7 +2807,8 @@ for gap in GAPS:
 
 # ----------------------------------------------------------------------------
 
-# Cell 34
+# Cell 35
+# ===== SECTION: accel ROC sweep (drop / weighted-velocity / accel) — prereqs: SETUP (cells 1-10) =====
 # --- Cell 34 (B): accel ROC sweep (anomaly-threshold sweep, gap in [2,3,4], HVRAE) ---
 MVP = dict(weighted=True, weight_scale=3.5, weight_power=1.0)  # fixed weighted-velocity baseline
 # Gate levels reused by cells 33/35/36 selection grid is separate; these are just for the ROC display.
@@ -2830,15 +2869,16 @@ for gap in GAPS:
 
 # ----------------------------------------------------------------------------
 
-# Cell 35
-# --- Cell 35 (C): per-GT-fall classifier at each method's F1-top-1 config (gap in [2,3,4], HVRAE) ---
+# Cell 36
+# ===== SECTION: classifier (accel-only / mvp-only / both / neither) — prereqs: SETUP + Toolkit (31a) =====
 for gap in GAPS:
-    prediction_gap = gap
-    calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+    velo = ensure_selected('velocity', gap)
+    drp = ensure_selected('drop', gap)
+    acc = ensure_selected('accel', gap)
     print(f"\n################  GAP = {gap}  ################")
-    dcfg = TOP_CONFIGS_BY_GAP[gap]['drop']['F1'][0]
-    vcfg = TOP_CONFIGS_BY_GAP[gap]['velocity']['F1'][0]
-    acfg = TOP_CONFIGS_BY_GAP[gap]['accel']['F1'][0]
+    dcfg = drp['F1'][0]
+    vcfg = velo['F1'][0]
+    acfg = acc['F1'][0]
     print(f"drop  (F1 top1): {cfg_full_label(dcfg)}")
     print(f"vel   (F1 top1): {cfg_full_label(vcfg)}")
     print(f"accel (F1 top1): {cfg_full_label(acfg)}")
@@ -2880,17 +2920,16 @@ for gap in GAPS:
 
 # ----------------------------------------------------------------------------
 
-# Cell 36
-# --- Cell 36 (D): MVP (velocity) vs Accel demo at F1-top-1 configs (gap in [2,3,4]) ---
+# Cell 37
+# ===== SECTION: MVP (velocity) vs Accel demo — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # Plots both methods' effective anomaly thresholds, predicted heights (1st-order velocity, 2nd-order
-# accel), pattern-window lines, and the acceleration trace. Thresholds/heights are illustrative
-# (detector unchanged).
+# accel), pattern-window lines, and the acceleration trace. Thresholds/heights are illustrative.
 for gap in GAPS:
-    prediction_gap = gap
-    calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+    velo = ensure_selected('velocity', gap)
+    acc = ensure_selected('accel', gap)
     print(f"\n################  GAP = {gap}  ################")
-    vcfg = TOP_CONFIGS_BY_GAP[gap]['velocity']['F1'][0]
-    acfg = TOP_CONFIGS_BY_GAP[gap]['accel']['F1'][0]
+    vcfg = velo['F1'][0]
+    acfg = acc['F1'][0]
     vel_dets, vel_tp, _, _ = run_config(HVRAE_loss_history, vcfg)
     acc_dets, acc_tp, _, _ = run_config(HVRAE_loss_history, acfg)
 
@@ -2921,54 +2960,45 @@ for gap in GAPS:
 
 # ----------------------------------------------------------------------------
 
-# Cell 37
-# --- Cell 37 (E): accel <-> velocity comparison (top-1 x top-1 per F-metric; gap in [2,3,4], HVRAE) ---
-# Reuses TOP_CONFIGS_BY_GAP (velocity from cell 31, accel from cell 33) and the toolkit from cell 31.
-# F1 then F2 TP/FN summaries first, then all plots (acceleration overlaid).
-config_results_av = {}       # gap -> accel<->velocity results (reused by cell 38)
+# Cell 38
+# ===== SECTION: accel <-> velocity (TP/FN) — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
+config_results_av = {}
 for gap in GAPS:
-    prediction_gap = gap
-    calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+    velo = ensure_selected('velocity', gap)
+    acc = ensure_selected('accel', gap)
     print(f"\n################  GAP = {gap}  ################")
-    tc = TOP_CONFIGS_BY_GAP[gap]
-    config_results_av[gap] = compare_pair('accel', tc['accel'], centroidAz_history,
-                                          'velocity', tc['velocity'], None)
+    config_results_av[gap] = compare_pair('accel', acc, centroidAz_history, 'velocity', velo, None)
     report_tpfn(config_results_av[gap], 'accel', centroidAz_history, 'magenta', 'velocity', None, 'green')
 
 
 # ----------------------------------------------------------------------------
 
-# Cell 38
-# --- Cell 38 (F): accel <-> velocity FP disagreement (gap in [2,3,4]; reuses config_results_av from cell 37) ---
+# Cell 39
+# ===== SECTION: accel <-> velocity (FP) — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
+# Self-contained: re-derives the comparison via ensure_selected (does not depend on the TP/FN cell).
 for gap in GAPS:
-    prediction_gap = gap
-    calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+    velo = ensure_selected('velocity', gap)
+    acc = ensure_selected('accel', gap)
     print(f"\n################  GAP = {gap}  ################")
-    report_fp(config_results_av[gap], 'accel', centroidAz_history, 'magenta', 'velocity', None, 'green')
+    res = compare_pair('accel', acc, centroidAz_history, 'velocity', velo, None)
+    report_fp(res, 'accel', centroidAz_history, 'magenta', 'velocity', None, 'green')
 
 
 # ----------------------------------------------------------------------------
 
-# Cell 39
-# --- Cell 39 (G): accel_guard_vel <-> velocity comparison (top-1 x top-1 per F; gap in [2,3,4], HVRAE) ---
-# accel_guard_vel = the velocity (1st-order) detector + an acceleration guard-rail: a candidate is kept
-# only if some frame in the last accel_prev_buffer frames (incl. the decision frame) had Az < -accel_guard_thr
-# (defaults buf=5, thr=2.0). The guard is a veto meant to drop velocity's false-alarm clusters from
-# steady/controlled descents while keeping the same true falls -> higher precision/F1 at equal recall.
-# Reuses TOP_CONFIGS_BY_GAP['velocity'] (cell 31), centroidAz_history (cell 33), and the cell-31 toolkit.
-config_results_gv = {}       # gap -> accel_guard_vel <-> velocity results
+# Cell 40
+# ===== SECTION: accel_guard_vel <-> velocity — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
+# accel_guard_vel = velocity (1st-order) detector + an acceleration guard-rail veto: keep a candidate
+# only if some frame in the last accel_prev_buffer frames had Az < -accel_guard_thr (buf=5, thr=2.0).
+config_results_gv = {}
 for gap in GAPS:
-    prediction_gap = gap
-    calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+    velo = ensure_selected('velocity', gap)
+    guard = ensure_selected('accel_guard_vel', gap)
     print(f"\n################  GAP = {gap}  ################")
-    print("Selecting top-3 accel_guard_vel configs by F1/F2...")
-    TOP_CONFIGS_BY_GAP[gap]['accel_guard_vel'] = select_top_configs(
-        'accel_guard_vel', HVRAE_loss_history, az_history=centroidAz_history)
-    print_top3('accel_guard_vel', TOP_CONFIGS_BY_GAP[gap]['accel_guard_vel'])
-    print_top3('velocity', TOP_CONFIGS_BY_GAP[gap]['velocity'])
-    config_results_gv[gap] = compare_pair(
-        'accel_guard_vel', TOP_CONFIGS_BY_GAP[gap]['accel_guard_vel'], centroidAz_history,
-        'velocity', TOP_CONFIGS_BY_GAP[gap]['velocity'], None)
+    print_top3('accel_guard_vel', guard)
+    print_top3('velocity', velo)
+    config_results_gv[gap] = compare_pair('accel_guard_vel', guard, centroidAz_history,
+                                          'velocity', velo, None)
     report_tpfn(config_results_gv[gap], 'accel_guard_vel', centroidAz_history, 'purple',
                 'velocity', None, 'green')
     report_fp(config_results_gv[gap], 'accel_guard_vel', centroidAz_history, 'purple',
@@ -2977,7 +3007,7 @@ for gap in GAPS:
 
 # ----------------------------------------------------------------------------
 
-# Cell 40
+# Cell 41
 # =====================================================================================
 # P0 DIAGNOSTIC -- does per-point DOPPLER DISPERSION rise BEFORE the body hits the ground,
 # and does it separate fall-onset from VIGOROUS normal motion?
@@ -3137,23 +3167,19 @@ if p0_SHOW_PER_FALL and len(p0_F) > 0:
 
 # ----------------------------------------------------------------------------
 
-# Cell 41
-# --- Cell 41 (H): accel_weight_thr <-> velocity comparison (top-1 x top-1 per F; gap in [2,3,4], HVRAE) ---
-# accel_weight_thr = velocity (1st-order) detection + a weighted-anomaly threshold that MULTIPLIES velocity's
-# drop-ratio weight by an acceleration-severity weight (1 + az_scale * sev_az**az_power), where
-#   sev_az = clip(-clip(min(Az[start_win:end_win+1]), -g, 0)/g, 0, 1)   (min Az over the detection pattern).
-# Velocity factor (scale, power) is FIXED to the velocity method's best config for that F-metric; the accel
-# factor (az_scale, az_power) is swept on the fine grid. az_scale=0 -> reduces to the best velocity weight.
-# Requires TOP_CONFIGS_BY_GAP['velocity'] (cell 31) and centroidAz_history (cell 33). Does NOT touch cell 40.
-config_results_awt = {}       # gap -> accel_weight_thr <-> velocity results
+# Cell 42
+# ===== SECTION: accel_weight_thr <-> velocity — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
+# accel_weight_thr = velocity detection + a weighted-anomaly threshold = PRODUCT of velocity's drop-ratio
+# weight and an acceleration-severity weight (1 + az_scale*sev_az**az_power), sev_az from min(Az) over the
+# detection pattern. Velocity factor is fixed to velocity's per-F best; the accel factor is swept (handled
+# inside ensure_selected('accel_weight_thr', gap)).
+config_results_awt = {}
 for gap in GAPS:
-    prediction_gap = gap
-    calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+    velo = ensure_selected('velocity', gap)
+    awt = ensure_selected('accel_weight_thr', gap)
     print(f"\n################  GAP = {gap}  ################")
 
-    # --- Az-window diagnostic: does a fall-like (downward) Az land in the weighted-anomaly's reach? ---
-    # A TP-eligible detection has det in [F-lower_bound, F-prediction_gap]; its severity reads
-    # min(Az) over [det-9, det]; across those det that is min(Az[F-lower_bound-9 : F-prediction_gap+1]).
+    # Az-window diagnostic: does a fall-like (downward) Az land in the weighted-anomaly's reach?
     n_fall_like = 0
     for F in [int(f) for f in gt_start_falls]:
         lo = max(0, F - 5 - 9); hi = min(len(centroidAz_history), F - gap + 1)
@@ -3166,21 +3192,10 @@ for gap in GAPS:
     print(f"  Az-window diagnostic: {n_fall_like}/{len(gt_start_falls)} GT falls show a fall-like trough "
           f"(sev_az >= 0.2) within the weighted-anomaly window — if low, accel can't help by construction.")
 
-    # --- select accel_weight_thr top-3 per F-metric; velocity factor = velocity's best for that metric ---
-    vel_top = TOP_CONFIGS_BY_GAP[gap]['velocity']
-    awt = {}
-    for fk in ('F1', 'F2'):
-        vb = vel_top[fk][0]
-        sel = select_top_configs('accel_weight_thr', HVRAE_loss_history, az_history=centroidAz_history,
-                                 vel_scale=vb['scale'], vel_power=vb['power'])
-        awt[fk] = sel[fk]
-    TOP_CONFIGS_BY_GAP[gap]['accel_weight_thr'] = awt
     print_top3('accel_weight_thr', awt)
-    print_top3('velocity', vel_top)
-
-    config_results_awt[gap] = compare_pair(
-        'accel_weight_thr', awt, centroidAz_history,
-        'velocity', vel_top, None)
+    print_top3('velocity', velo)
+    config_results_awt[gap] = compare_pair('accel_weight_thr', awt, centroidAz_history,
+                                           'velocity', velo, None)
     report_tpfn(config_results_awt[gap], 'accel_weight_thr', centroidAz_history, 'teal',
                 'velocity', None, 'green')
     report_fp(config_results_awt[gap], 'accel_weight_thr', centroidAz_history, 'teal',
