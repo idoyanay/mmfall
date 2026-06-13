@@ -835,90 +835,111 @@ class compute_metric:
         return tpr, fpr
 
 
+# ---- Composable detection-method tokens ----
+# A detection "method" is a '+'-joined set of orthogonal component tokens parsed by
+# parse_method(). Bare '' / 'none' / 'drop' is the base detector (raw centroidZ drop +
+# binary anomaly check). Tokens:
+#   velocity_weight     -- candidate adds Vz*t; anomaly threshold weighted by the drop-ratio
+#   accel_extrapolation -- candidate adds 0.5*clip(Az)*t**2 (and that term enters the ratio)
+#   accel_gate          -- candidate filter: require min Az over the recent window <= -accel_thr
+#   accel_weight        -- anomaly threshold weighted by acceleration severity (min Az)
+#   clf_weight          -- anomaly threshold weighted by a supervised onset probability (clf_score_history[j])
+# See acceleration_method.md for the full component algebra.
+ALLOWED_TOKENS = {'velocity_weight', 'accel_extrapolation', 'accel_gate', 'accel_weight', 'clf_weight'}
+CANONICAL_ORDER = ['velocity_weight', 'accel_extrapolation', 'accel_gate', 'accel_weight', 'clf_weight']
+
+
+def parse_method(method):
+    """Parse a '+'-joined method string into a set of active component tokens.
+
+    '' / 'none' / 'drop' -> empty set (the base raw-drop detector). Any token not in
+    ALLOWED_TOKENS raises ValueError (fail-fast; old method names are intentionally rejected).
+    """
+    toks = set()
+    for raw in str(method).split('+'):
+        tok = raw.strip()
+        if tok in ('', 'none', 'drop'):
+            continue
+        if tok not in ALLOWED_TOKENS:
+            raise ValueError(
+                f"unknown method token {tok!r}; allowed: {sorted(ALLOWED_TOKENS)} "
+                f"(or 'drop'/'none'/'' for the base)")
+        toks.add(tok)
+    return toks
+
+
+def canonical_method(method):
+    """Canonical '+'-joined string for a method (tokens sorted by CANONICAL_ORDER).
+
+    Order-independent, so 'accel_weight+velocity_weight' and 'velocity_weight+accel_weight'
+    map to the same key. Empty -> 'drop'. Use for cache keys and labels.
+    """
+    toks = parse_method(method)
+    if not toks:
+        return 'drop'
+    return '+'.join(t for t in CANONICAL_ORDER if t in toks)
+
+
 class compute_metric_early_predict:
     def __init__(self, prediction_gap, lower_bound=5):
         self.prediction_gap = prediction_gap
         self.lower_bound = lower_bound
 
-    def detect_falls(self, loss_history, centroidZ_history, threshold, centroidZ_thr=0.6, method='drop', centroidVz_history=None, centroidAz_history=None, frame_duration=0.1, weighted=False, weight_scale=1.0, weight_power=1.0, accel_thr=None, g_clamp=9.8, accel_prev_buffer=5, accel_guard_thr=2.0, az_scale=0.0, az_power=1.0):
+    def detect_falls(self, loss_history, centroidZ_history, threshold, centroidZ_thr=0.6, method='drop', centroidVz_history=None, centroidAz_history=None, frame_duration=0.1, weight_scale=1.0, weight_power=1.0, accel_thr=None, g_clamp=9.8, az_scale=0.0, az_power=1.0, clf_score_history=None, clf_scale=0.0, clf_power=1.0):
         assert len(loss_history) == len(centroidZ_history), "ERROR: The length of loss history is different than the length of centroidZ history!"
+        toks = parse_method(method)
+        use_vel = 'velocity_weight' in toks
+        use_accel_ex = 'accel_extrapolation' in toks
+        use_gate = 'accel_gate' in toks
+        use_accel_wt = 'accel_weight' in toks
+        use_clf_wt = 'clf_weight' in toks
+        if use_vel:
+            assert centroidVz_history is not None, "centroidVz_history required for the velocity_weight token"
+        if use_accel_ex or use_gate or use_accel_wt:
+            assert centroidAz_history is not None, "centroidAz_history required for accel_extrapolation/accel_gate/accel_weight tokens"
+        if use_clf_wt:
+            assert clf_score_history is not None, "clf_score_history required for the clf_weight token"
         seq_len                 = len(loss_history)
         win_len                 = 10
         centroidZ_dropthres     = centroidZ_thr
+        t                       = self.prediction_gap * frame_duration
         i                       = win_len - 1
         detected_falls_idx      = []
         while i < seq_len:
             start_win = i - (win_len - 1)
             end_win = i
-            if method == 'drop':
-                if centroidZ_history[start_win] - centroidZ_history[end_win] >= centroidZ_dropthres:
-                    detected_falls_idx.append(int(end_win))
-            elif method == 'velocity':
-                assert centroidVz_history is not None, "centroidVz_history required for method='velocity'"
-                estimated_Z = centroidZ_history[end_win] + centroidVz_history[end_win] * self.prediction_gap * frame_duration
-                if centroidZ_history[start_win] - estimated_Z >= centroidZ_dropthres:
-                    detected_falls_idx.append((int(end_win), int(start_win)))
-            elif method == 'accel':
-                assert centroidVz_history is not None, "centroidVz_history required for method='accel'"
-                assert centroidAz_history is not None, "centroidAz_history required for method='accel'"
-                # #1: second-order (constant-acceleration) extrapolation of centroidZ.
-                # Az is clamped to +/- free-fall; positive (decelerating) Az raises estimated_Z
-                # and so suppresses false falls from fast-but-controlled descents.
-                t = self.prediction_gap * frame_duration
+            # Candidate (drop test): velocity_weight adds Vz*t; accel_extrapolation adds 0.5*Az*t**2.
+            estimated_Z = centroidZ_history[end_win]
+            if use_vel:
+                estimated_Z += centroidVz_history[end_win] * t
+            if use_accel_ex:
                 az_used = min(max(centroidAz_history[end_win], -g_clamp), g_clamp)
-                estimated_Z = centroidZ_history[end_win] + centroidVz_history[end_win] * t + 0.5 * az_used * t ** 2
-                drop_ok = centroidZ_history[start_win] - estimated_Z >= centroidZ_dropthres
-                # #2: acceleration gate over the recent window near the decision frame
-                if accel_thr:
-                    gate_lo = max(0, end_win - self.lower_bound)
-                    gate_ok = min(centroidAz_history[gate_lo:end_win + 1]) <= -accel_thr
-                else:
-                    gate_ok = True
-                if drop_ok and gate_ok:
-                    detected_falls_idx.append((int(end_win), int(start_win)))
-            elif method == 'accel_guard_vel':
-                assert centroidVz_history is not None and centroidAz_history is not None, \
-                    "centroidVz_history and centroidAz_history required for method='accel_guard_vel'"
-                # velocity (1st-order) extrapolation -- identical to method='velocity'
-                estimated_Z = centroidZ_history[end_win] + centroidVz_history[end_win] * self.prediction_gap * frame_duration
-                drop_ok = centroidZ_history[start_win] - estimated_Z >= centroidZ_dropthres
-                # guard-rail: a fall-like downward Az (< -accel_guard_thr) must appear in the last
-                # accel_prev_buffer frames (including the decision frame end_win)
-                guard_lo = max(0, end_win - accel_prev_buffer + 1)
-                guard_ok = any(centroidAz_history[j] < -accel_guard_thr for j in range(guard_lo, end_win + 1))
-                if drop_ok and guard_ok:
-                    detected_falls_idx.append((int(end_win), int(start_win)))
-            elif method == 'accel_weight_thr':
-                assert centroidVz_history is not None, "centroidVz_history required for method='accel_weight_thr'"
-                assert centroidAz_history is not None, "centroidAz_history required for method='accel_weight_thr'"
-                # candidate generation IDENTICAL to method='velocity' (1st-order Vz extrapolation);
-                # acceleration enters only via the weighted-anomaly threshold below.
-                estimated_Z = centroidZ_history[end_win] + centroidVz_history[end_win] * self.prediction_gap * frame_duration
-                if centroidZ_history[start_win] - estimated_Z >= centroidZ_dropthres:
-                    detected_falls_idx.append((int(end_win), int(start_win)))
+                estimated_Z += 0.5 * az_used * t ** 2
+            drop_ok = centroidZ_history[start_win] - estimated_Z >= centroidZ_dropthres
+            # accel_gate filter: a fall-like downward Az near the decision frame (accel_thr=None passes).
+            if use_gate and accel_thr is not None:
+                gate_lo = max(0, end_win - self.lower_bound)
+                drop_ok = drop_ok and (min(centroidAz_history[gate_lo:end_win + 1]) <= -accel_thr)
+            if drop_ok:
+                detected_falls_idx.append((int(end_win), int(start_win)))
             i += 1
 
-
-        # Anomaly filtering: check if anomaly score exceeds threshold in detection window
+        # Anomaly filtering. If any weight token is active the effective threshold is lowered by the
+        # product of the active weight factors (velocity drop-ratio and/or accel severity); else a
+        # plain binary anomaly check is used over the same backward window.
+        weighted = use_vel or use_accel_wt or use_clf_wt
         final_detected_falls_idx    = []
-        for det_item in detected_falls_idx:
-            # Unpack: velocity method stores (end_win, start_win) tuples, drop stores ints
-            if isinstance(det_item, tuple):
-                det, det_start_win = det_item
-            else:
-                det, det_start_win = det_item, None
-
+        for det, det_start_win in detected_falls_idx:
             detection_window_early_buffer = self.lower_bound
             detection_window_start = max(0, det - (win_len - 1) - detection_window_early_buffer)
             detection_window_end = det - (win_len - 1)
 
-            if weighted and method in ('velocity', 'accel', 'accel_guard_vel', 'accel_weight_thr') and det_start_win is not None:
-                # Weighted anomaly check: lower effective threshold for larger drops.
-                # method='accel_weight_thr' multiplies in an acceleration-severity factor (one value per
-                # detection): min Az over the detection pattern [det_start_win, det], g-normalized to [0,1].
+            if weighted:
                 Z_ref = centroidZ_history[det_start_win]
+                # accel_weight: one severity value per detection -- min Az over [det_start_win, det],
+                # clamped to free-fall and g-normalized to [0, 1].
                 weight_az = 1.0
-                if method == 'accel_weight_thr':
+                if use_accel_wt:
                     az_min = min(centroidAz_history[det_start_win:det + 1])
                     if not np.isfinite(az_min):
                         az_min = 0.0
@@ -926,22 +947,27 @@ class compute_metric_early_predict:
                     weight_az = 1 + az_scale * (sev_az ** az_power)
                 passed = False
                 for j in range(detection_window_start, detection_window_end + 1):
+                    weight = 1.0
                     if Z_ref > 0:
-                        estimated_Z_j = centroidZ_history[j] + centroidVz_history[j] * self.prediction_gap * frame_duration
-                        ratio = max(0, (Z_ref - estimated_Z_j) / Z_ref)
-                        weight = 1 + weight_scale * (ratio ** weight_power)
-                        if method == 'accel_weight_thr':
-                            weight = weight * weight_az
-                        effective_threshold = threshold / weight
-                    else:
-                        effective_threshold = threshold
+                        if use_vel:
+                            # ratio mirrors the candidate's estimated_Z (incl. the accel term if active)
+                            est_j = centroidZ_history[j] + centroidVz_history[j] * t
+                            if use_accel_ex:
+                                est_j += 0.5 * min(max(centroidAz_history[j], -g_clamp), g_clamp) * t ** 2
+                            ratio = max(0, (Z_ref - est_j) / Z_ref)
+                            weight *= 1 + weight_scale * (ratio ** weight_power)
+                        if use_accel_wt:
+                            weight *= weight_az
+                    if use_clf_wt:
+                        weight *= 1 + clf_scale * (clf_score_history[j] ** clf_power)
+                    effective_threshold = threshold / weight
                     if loss_history[j] >= effective_threshold:
                         passed = True
                         break
                 if passed:
                     final_detected_falls_idx.append(det)
             else:
-                # Original binary check
+                # Binary anomaly check
                 ones_idx_window = [j for j in range(detection_window_start, detection_window_end + 1)
                                    if loss_history[j] >= threshold]
                 if ones_idx_window:
@@ -1000,21 +1026,21 @@ class compute_metric_early_predict:
 
         return falls_tp, falls_fp, falls_fn
 
-    def cal_roc_anomaly(self, loss_history, centroidZ_history, gt_start_falls, gt_predict_frames=None, method='drop', centroidVz_history=None, centroidAz_history=None, frame_duration=0.1, centroidZ_thr=0.6, weighted=False, weight_scale=1.0, weight_power=1.0, accel_thr=None, g_clamp=9.8, accel_prev_buffer=5, accel_guard_thr=2.0):
+    def cal_roc_anomaly(self, loss_history, centroidZ_history, gt_start_falls, gt_predict_frames=None, method='drop', centroidVz_history=None, centroidAz_history=None, frame_duration=0.1, centroidZ_thr=0.6, weight_scale=1.0, weight_power=1.0, accel_thr=None, g_clamp=9.8, az_scale=0.0, az_power=1.0):
         n_gt_falls = len(gt_start_falls)
         tpr, fpr = [], []
         for threshold in np.arange(0.0, 10.0, 0.1):
-            detected_falls_idx, _ = self.detect_falls(loss_history, centroidZ_history, threshold, centroidZ_thr, method=method, centroidVz_history=centroidVz_history, centroidAz_history=centroidAz_history, frame_duration=frame_duration, weighted=weighted, weight_scale=weight_scale, weight_power=weight_power, accel_thr=accel_thr, g_clamp=g_clamp, accel_prev_buffer=accel_prev_buffer, accel_guard_thr=accel_guard_thr)
+            detected_falls_idx, _ = self.detect_falls(loss_history, centroidZ_history, threshold, centroidZ_thr, method=method, centroidVz_history=centroidVz_history, centroidAz_history=centroidAz_history, frame_duration=frame_duration, weight_scale=weight_scale, weight_power=weight_power, accel_thr=accel_thr, g_clamp=g_clamp, az_scale=az_scale, az_power=az_power)
             falls_tp, falls_fp, falls_fn = self.find_tpfpfn(detected_falls_idx, gt_start_falls, gt_predict_frames)
             tpr.append(len(falls_tp) / n_gt_falls)
             fpr.append(len(falls_fp))
         return tpr, fpr
 
-    def cal_roc_centroid(self, loss_history, centroidZ_history, gt_start_falls, gt_predict_frames=None, method='drop', centroidVz_history=None, centroidAz_history=None, frame_duration=0.1, anomaly_thr=5, weighted=False, weight_scale=1.0, weight_power=1.0, accel_thr=None, g_clamp=9.8, accel_prev_buffer=5, accel_guard_thr=2.0):
+    def cal_roc_centroid(self, loss_history, centroidZ_history, gt_start_falls, gt_predict_frames=None, method='drop', centroidVz_history=None, centroidAz_history=None, frame_duration=0.1, anomaly_thr=5, weight_scale=1.0, weight_power=1.0, accel_thr=None, g_clamp=9.8, az_scale=0.0, az_power=1.0):
         n_gt_falls = len(gt_start_falls)
         tpr, fpr = [], []
         for centroid_thr in np.arange(0.0, 1.5, 0.02):
-            detected_falls_idx, _ = self.detect_falls(loss_history, centroidZ_history, anomaly_thr, centroid_thr, method=method, centroidVz_history=centroidVz_history, centroidAz_history=centroidAz_history, frame_duration=frame_duration, weighted=weighted, weight_scale=weight_scale, weight_power=weight_power, accel_thr=accel_thr, g_clamp=g_clamp, accel_prev_buffer=accel_prev_buffer, accel_guard_thr=accel_guard_thr)
+            detected_falls_idx, _ = self.detect_falls(loss_history, centroidZ_history, anomaly_thr, centroid_thr, method=method, centroidVz_history=centroidVz_history, centroidAz_history=centroidAz_history, frame_duration=frame_duration, weight_scale=weight_scale, weight_power=weight_power, accel_thr=accel_thr, g_clamp=g_clamp, az_scale=az_scale, az_power=az_power)
 
             falls_tp, falls_fp, falls_fn = self.find_tpfpfn(detected_falls_idx, gt_start_falls, gt_predict_frames)
             tpr.append(len(falls_tp) / n_gt_falls)
@@ -1602,12 +1628,12 @@ for gap in [1, 2, 3]:
             method_arg = 'drop'
             vz_arg = None
         else:
-            method_arg = 'velocity'
+            method_arg = 'velocity_weight'
             vz_arg = centroidVz_history
 
         tpr, fpr = calculator.cal_roc_centroid(
             HVRAE_loss_history, centroidZ_history, gt_start_falls, gt_predict_frames,
-            method=method_arg, centroidVz_history=vz_arg,
+            method=method_arg, centroidVz_history=vz_arg, weight_scale=0.0,
             anomaly_thr=anom_thr,
         )
         results[method_name] = (tpr, fpr, ls, anom_thr)
@@ -1672,9 +1698,9 @@ for gap in [1, 2, 3]:
     for (cfg_name, weighted, scale, power), ls in zip(weighted_configs, linestyles_w):
         tpr, fpr = calculator.cal_roc_centroid(
             HVRAE_loss_history, centroidZ_history, gt_start_falls, gt_predict_frames,
-            method='velocity', centroidVz_history=centroidVz_history,
+            method='velocity_weight', centroidVz_history=centroidVz_history,
             anomaly_thr=anom_thr,
-            weighted=weighted, weight_scale=scale, weight_power=power,
+            weight_scale=(scale if weighted else 0.0), weight_power=power,
         )
         results[cfg_name] = (tpr, fpr, ls, anom_thr)
 
@@ -1735,12 +1761,12 @@ for gap in [1, 2, 3]:
                 method_arg = 'drop'
                 vz_arg = None
             else:
-                method_arg = 'velocity'
+                method_arg = 'velocity_weight'
                 vz_arg = centroidVz_history
 
             tpr, fpr = calculator.cal_roc_anomaly(
                 HVRAE_loss_history, centroidZ_history, gt_start_falls, gt_predict_frames,
-                method=method_arg, centroidVz_history=vz_arg,
+                method=method_arg, centroidVz_history=vz_arg, weight_scale=0.0,
                 centroidZ_thr=cz_thr,
             )
             plt.plot(fpr, tpr, color='r', linestyle=ls,
@@ -1763,12 +1789,12 @@ for gap in [1, 2, 3]:
 
 weighted_configs = [
     ('backward-drop',                  'drop',     False, 1.0, 1.0, 'k'),
-    ('Vz-projection p=1,s=1.5',       'velocity', False, 1.0, 1.0, 'y'),
-    ('Vz-projection w p=1.5,s=3',     'velocity', True,  3,   1.5, 'r'),
-    ('Vz-projection w p=1,s=3.0',     'velocity', True,  3.0, 1.0, 'b'),
-    ('Vz-projection w p=2,s=2.0',     'velocity', True,  2.0, 2.0, 'c'),
-    ('Vz-projection w p=1,s=3.5',     'velocity', True,  3.5, 1.0, 'g'),
-    ('Vz-projection w p=2,s=1.5',     'velocity', True,  1.5, 2.0, 'm'),
+    ('Vz-projection p=1,s=1.5',       'velocity_weight', False, 1.0, 1.0, 'y'),
+    ('Vz-projection w p=1.5,s=3',     'velocity_weight', True,  3,   1.5, 'r'),
+    ('Vz-projection w p=1,s=3.0',     'velocity_weight', True,  3.0, 1.0, 'b'),
+    ('Vz-projection w p=2,s=2.0',     'velocity_weight', True,  2.0, 2.0, 'c'),
+    ('Vz-projection w p=1,s=3.5',     'velocity_weight', True,  3.5, 1.0, 'g'),
+    ('Vz-projection w p=2,s=1.5',     'velocity_weight', True,  1.5, 2.0, 'm'),
 ]
 
 for gap in [1, 2, 3]:
@@ -1777,12 +1803,12 @@ for gap in [1, 2, 3]:
         plt.figure(figsize=(10, 6))
 
         for cfg_name, method_arg, weighted, scale, power, color in weighted_configs:
-            vz_arg = centroidVz_history if method_arg == 'velocity' else None
+            vz_arg = centroidVz_history if method_arg == 'velocity_weight' else None
             tpr, fpr = calculator.cal_roc_anomaly(
                 HVRAE_loss_history, centroidZ_history, gt_start_falls, gt_predict_frames,
                 method=method_arg, centroidVz_history=vz_arg,
                 centroidZ_thr=cz_thr,
-                weighted=weighted, weight_scale=scale, weight_power=power,
+                weight_scale=(scale if weighted else 0.0), weight_power=power,
             )
             plt.plot(fpr, tpr, color=color, linestyle='-',
                      linewidth=2, label=f'HVRAE ({cfg_name})')
@@ -1804,19 +1830,19 @@ for gap in [1, 2, 3]:
 # Cell 19
 # --- Combined comparison plot (selected configs, one plot per gap) ---
 combined_configs_06 = [
-    ('MVP-Algorithm p=2,s=1.5,cz=0.6',  'velocity', True,  1.5, 2.0, 0.6, 'm'),
-    ('MVP-Algorithm p=1,s=3.5,cz=0.6',  'velocity', True,  3.5, 1.0, 0.6, 'g'),
-    ('MVP-Algorithm p=1.5,s=4,cz=0.6',  'velocity', True,  4.0, 1.5, 0.6, 'c'),
-    ('MVP-Algorithm p=0,s=0,cz=0.6',  'velocity',       True, 0.0, 0.0, 0.6, 'b'),
+    ('MVP-Algorithm p=2,s=1.5,cz=0.6',  'velocity_weight', True,  1.5, 2.0, 0.6, 'm'),
+    ('MVP-Algorithm p=1,s=3.5,cz=0.6',  'velocity_weight', True,  3.5, 1.0, 0.6, 'g'),
+    ('MVP-Algorithm p=1.5,s=4,cz=0.6',  'velocity_weight', True,  4.0, 1.5, 0.6, 'c'),
+    ('MVP-Algorithm p=0,s=0,cz=0.6',  'velocity_weight',       True, 0.0, 0.0, 0.6, 'b'),
     ('Basic-Algorithm cZ=0.6',       'drop',     False, 1.0, 1.0, 0.6, 'k'),
     ('Basic-Algorithm cZ=0.4',       'drop',     False, 1.0, 1.0, 0.4, 'r'),
 ]
 
 combined_configs_08 = [
-    ('MVP-Algorithm p=2,s=1.5,cz=0.8',  'velocity', True,  1.5, 2.0, 0.8, 'm'),
-    ('MVP-Algorithm p=1,s=3.5,cz=0.8',  'velocity', True,  3.5, 1.0, 0.8, 'g'),
-    ('MVP-Algorithm p=1.5,s=4,cz=0.8',  'velocity', True,  4.0, 1.5, 0.8, 'c'),
-    ('MVP-Algorithm p=0,s=0,cz=0.8',  'velocity', True,  0.0, 0.0, 0.8, 'b'),
+    ('MVP-Algorithm p=2,s=1.5,cz=0.8',  'velocity_weight', True,  1.5, 2.0, 0.8, 'm'),
+    ('MVP-Algorithm p=1,s=3.5,cz=0.8',  'velocity_weight', True,  3.5, 1.0, 0.8, 'g'),
+    ('MVP-Algorithm p=1.5,s=4,cz=0.8',  'velocity_weight', True,  4.0, 1.5, 0.8, 'c'),
+    ('MVP-Algorithm p=0,s=0,cz=0.8',  'velocity_weight', True,  0.0, 0.0, 0.8, 'b'),
     ('Basic-Algorithm cZ=0.6',       'drop',     False, 1.0, 1.0, 0.6, 'k'),
     ('Basic-Algorithm cZ=0.4',       'drop',     False, 1.0, 1.0, 0.4, 'r'),
 ]
@@ -1829,12 +1855,12 @@ for cfg_set in combined_configs_list:
       plt.figure(figsize=(10, 6))
 
       for cfg_name, method_arg, weighted, scale, power, cz_thr, color in cfg_set:
-          vz_arg = centroidVz_history if method_arg == 'velocity' else None
+          vz_arg = centroidVz_history if method_arg == 'velocity_weight' else None
           tpr, fpr = calculator.cal_roc_anomaly(
               HVRAE_loss_history, centroidZ_history, gt_start_falls, gt_predict_frames,
               method=method_arg, centroidVz_history=vz_arg,
               centroidZ_thr=cz_thr,
-              weighted=weighted, weight_scale=scale, weight_power=power,
+              weight_scale=(scale if weighted else 0.0), weight_power=power,
           )
           plt.plot(fpr, tpr, color=color, linestyle='-',
                   linewidth=2, label=f'{cfg_name}')
@@ -1857,12 +1883,12 @@ calculator = compute_metric_early_predict(prediction_gap=2)
 plt.figure(figsize=(10, 6))
 
 for cfg_name, method_arg, weighted, scale, power, cz_thr, color in combined_configs_06:
-    vz_arg = centroidVz_history if method_arg == 'velocity' else None
+    vz_arg = centroidVz_history if method_arg == 'velocity_weight' else None
     tpr, fpr = calculator.cal_roc_anomaly(
         HVRAE_loss_history, centroidZ_history, gt_start_falls, gt_predict_frames,
         method=method_arg, centroidVz_history=vz_arg,
         centroidZ_thr=cz_thr,
-        weighted=weighted, weight_scale=scale, weight_power=power,
+        weight_scale=(scale if weighted else 0.0), weight_power=power,
     )
     plt.plot(fpr, tpr, color=color, linestyle='-',
              linewidth=2, label=f'HVRAE ({cfg_name})')
@@ -1894,15 +1920,15 @@ for thr in np.arange(0.1, 2.01, 0.05):
     )
     v_dets, _ = calc_tmp.detect_falls(
         HVRAE_loss_history, centroidZ_history, thr,
-        centroidZ_thr=0.6, method='velocity',
+        centroidZ_thr=0.6, method='velocity_weight',
         centroidVz_history=centroidVz_history,
-        weighted=True, weight_scale=3.5, weight_power=1.0,
+        weight_scale=3.5, weight_power=1.0,
     )
     vu_dets, _ = calc_tmp.detect_falls(
         HVRAE_loss_history, centroidZ_history, thr,
-        centroidZ_thr=0.6, method='velocity',
+        centroidZ_thr=0.6, method='velocity_weight',
         centroidVz_history=centroidVz_history,
-        weighted=False,
+        weight_scale=0.0,
     )
     d_tp, _, _ = calc_tmp.find_tpfpfn(d_dets, gt_start_falls, gt_predict_frames)
     v_tp, _, _ = calc_tmp.find_tpfpfn(v_dets, gt_start_falls, gt_predict_frames)
@@ -1930,15 +1956,15 @@ drop_dets, _ = calc.detect_falls(
 )
 vel_dets, _ = calc.detect_falls(
     HVRAE_loss_history, centroidZ_history, anomaly_thr,
-    centroidZ_thr=0.6, method='velocity',
+    centroidZ_thr=0.6, method='velocity_weight',
     centroidVz_history=centroidVz_history,
-    weighted=True, weight_scale=3.5, weight_power=1.0,
+    weight_scale=3.5, weight_power=1.0,
 )
 vel_unw_dets, _ = calc.detect_falls(
     HVRAE_loss_history, centroidZ_history, anomaly_thr,
-    centroidZ_thr=0.6, method='velocity',
+    centroidZ_thr=0.6, method='velocity_weight',
     centroidVz_history=centroidVz_history,
-    weighted=False,
+    weight_scale=0.0,
 )
 
 drop_tp, drop_fp, drop_fn = calc.find_tpfpfn(drop_dets, gt_start_falls, gt_predict_frames)
@@ -1998,9 +2024,9 @@ drop_dets, _ = calc.detect_falls(
 )
 vel_dets, _ = calc.detect_falls(
     HVRAE_loss_history, centroidZ_history, anomaly_thr,
-    centroidZ_thr=0.6, method='velocity',
+    centroidZ_thr=0.6, method='velocity_weight',
     centroidVz_history=centroidVz_history,
-    weighted=True, weight_scale=3.5, weight_power=1.0,
+    weight_scale=3.5, weight_power=1.0,
 )
 
 # Find first detected frame near gt_hit for each method
@@ -2063,8 +2089,8 @@ for gap in [1, 2, 3]:
         # radar velocity with centroidZ_thr=0.4
         tpr_radar, fpr_radar = calculator.cal_roc_anomaly(
             loss_hist, centroidZ_history, gt_start_falls, gt_predict_frames,
-            method='velocity', centroidVz_history=centroidVz_history,
-            centroidZ_thr=0.4,
+            method='velocity_weight', centroidVz_history=centroidVz_history,
+            centroidZ_thr=0.4, weight_scale=0.0,
         )
         plt.plot(fpr_radar, tpr_radar, color=colors[model_name], linestyle='--',
                  linewidth=2, label=f'{model_name} radar (cZ=0.4)')
@@ -2417,8 +2443,7 @@ F_CZ_GRID = [0.4, 0.5, 0.6, 0.7, 0.8]
 F_SCALE_GRID = [1.0, 1.5, 3.5]
 F_POWER_GRID = [1.0, 2.0]
 F_ACCEL_GRID = [None, 2.0, 4.0, 6.0]
-F_GUARD_GRID = [1.0, 2.0, 3.0]
-# Fine grids: velocity's (scale, power) and accel_weight_thr's (az_scale, az_power).
+# Fine grids: velocity_weight's (scale, power) and accel_weight's (az_scale, az_power).
 F_SCALE_GRID_FINE = [round(x, 1) for x in np.arange(0.0, 3.5, 0.2)]   # 0.0..3.4 (18 vals)
 F_POWER_GRID_FINE = [round(x, 1) for x in np.arange(1.0, 2.01, 0.1)]  # 1.0..2.0 (11 vals)
 
@@ -2436,61 +2461,68 @@ def fbeta(tp, fp, fn, beta):
 
 
 def run_config(loss_history, cfg, az_history=None):
-    """detect_falls + find_tpfpfn for a fully-specified config. Returns (dets, tp, fp, fn).
-    az_history overrides the acceleration source for method='accel' (default: global centroidAz_history)."""
+    """detect_falls + find_tpfpfn for a fully-specified token config. Returns (dets, tp, fp, fn).
+    az_history overrides the acceleration source for accel tokens (default: global centroidAz_history)."""
     m = cfg['method']
+    toks = parse_method(m)
     kwargs = dict(method=m, centroidZ_thr=cfg['centroidZ_thr'])
-    if m in ('velocity', 'accel', 'accel_guard_vel', 'accel_weight_thr'):
-        kwargs.update(centroidVz_history=centroidVz_history, weighted=True,
+    if 'velocity_weight' in toks:
+        kwargs.update(centroidVz_history=centroidVz_history,
                       weight_scale=cfg['scale'], weight_power=cfg['power'])
-    if m == 'accel_weight_thr':
-        az = az_history if az_history is not None else centroidAz_history
-        kwargs.update(centroidAz_history=az, az_scale=cfg['az_scale'], az_power=cfg['az_power'])
-    if m in ('accel', 'accel_guard_vel'):
-        az = az_history if az_history is not None else centroidAz_history
-        if m == 'accel':
-            kwargs.update(centroidAz_history=az, accel_thr=cfg['accel_thr'])
-        else:
-            kwargs.update(centroidAz_history=az, accel_guard_thr=cfg['accel_guard_thr'],
-                          accel_prev_buffer=cfg['accel_prev_buffer'])
+    if toks & {'accel_extrapolation', 'accel_gate', 'accel_weight'}:
+        kwargs['centroidAz_history'] = az_history if az_history is not None else centroidAz_history
+    if 'accel_gate' in toks:
+        kwargs['accel_thr'] = cfg['accel_thr']
+    if 'accel_weight' in toks:
+        kwargs.update(az_scale=cfg['az_scale'], az_power=cfg['az_power'])
+    if 'clf_weight' in toks:
+        kwargs.update(clf_score_history=clf_score_history, clf_scale=cfg['clf_scale'], clf_power=cfg['clf_power'])
     dets, _ = calc.detect_falls(loss_history, centroidZ_history, cfg['anomaly_thr'], **kwargs)
     tp, fp, fn = calc.find_tpfpfn(dets, gt_start_falls, gt_predict_frames)
     return dets, tp, fp, fn
 
 
 def _config_grid(method, vel_scale=None, vel_power=None):
-    grid = []
-    # velocity and accel_weight_thr sweep the FINE grid; accel/accel_guard_vel stay coarse.
-    fine = method in ('velocity', 'accel_weight_thr')
+    """Build the sweep grid for a token method. velocity_weight sweeps (scale, power) -- on the FINE
+    grid unless an accel candidate term is present; accel_gate sweeps accel_thr (incl. None=off);
+    accel_weight sweeps (az_scale, az_power) on the fine grid with the velocity factor PINNED to
+    (vel_scale, vel_power)."""
+    m = canonical_method(method)
+    toks = parse_method(m)
+    has_vw, has_ae = 'velocity_weight' in toks, 'accel_extrapolation' in toks
+    has_ag, has_aw = 'accel_gate' in toks, 'accel_weight' in toks
+    has_clf = 'clf_weight' in toks
+    fine = has_vw and not (has_ae or has_ag)
     sgrid = F_SCALE_GRID_FINE if fine else F_SCALE_GRID
     pgrid = F_POWER_GRID_FINE if fine else F_POWER_GRID
+    grid = []
     for a in F_ANOMALY_GRID:
         for cz in F_CZ_GRID:
-            if method == 'drop':
-                grid.append({'method': 'drop', 'anomaly_thr': float(a), 'centroidZ_thr': float(cz)})
-            elif method == 'accel_weight_thr':
-                # velocity factor (scale, power) FIXED to velocity's best; accel factor swept on fine grid.
-                for azs in sgrid:
-                    for azp in pgrid:
-                        grid.append({'method': 'accel_weight_thr', 'anomaly_thr': float(a),
-                                     'centroidZ_thr': float(cz), 'scale': vel_scale, 'power': vel_power,
-                                     'az_scale': azs, 'az_power': azp})
+            base = {'method': m, 'anomaly_thr': float(a), 'centroidZ_thr': float(cz)}
+            # velocity factor: pinned when accel_weight is present (the accel factor is the sweep),
+            # otherwise swept; absent when there is no velocity_weight token.
+            if has_vw and (has_aw or has_clf):
+                vel_pairs = [(vel_scale, vel_power)]
+            elif has_vw:
+                vel_pairs = [(s, p) for s in sgrid for p in pgrid]
             else:
-                for s in sgrid:
-                    for p in pgrid:
-                        if method == 'velocity':
-                            grid.append({'method': 'velocity', 'anomaly_thr': float(a),
-                                         'centroidZ_thr': float(cz), 'scale': s, 'power': p})
-                        elif method == 'accel':
-                            for at in F_ACCEL_GRID:
-                                grid.append({'method': 'accel', 'anomaly_thr': float(a),
-                                             'centroidZ_thr': float(cz), 'scale': s, 'power': p,
-                                             'accel_thr': at})
-                        elif method == 'accel_guard_vel':
-                            for gthr in F_GUARD_GRID:
-                                grid.append({'method': 'accel_guard_vel', 'anomaly_thr': float(a),
-                                             'centroidZ_thr': float(cz), 'scale': s, 'power': p,
-                                             'accel_guard_thr': gthr, 'accel_prev_buffer': 5})
+                vel_pairs = [(None, None)]
+            for (s, p) in vel_pairs:
+                for at in (F_ACCEL_GRID if has_ag else [None]):
+                    for azs in (F_SCALE_GRID_FINE if has_aw else [None]):
+                        for azp in (F_POWER_GRID_FINE if has_aw else [None]):
+                            for clfs in (F_SCALE_GRID_FINE if has_clf else [None]):
+                                for clfp in (F_POWER_GRID_FINE if has_clf else [None]):
+                                    cfg = dict(base)
+                                    if has_vw:
+                                        cfg['scale'], cfg['power'] = s, p
+                                    if has_ag:
+                                        cfg['accel_thr'] = at
+                                    if has_aw:
+                                        cfg['az_scale'], cfg['az_power'] = azs, azp
+                                    if has_clf:
+                                        cfg['clf_scale'], cfg['clf_power'] = clfs, clfp
+                                    grid.append(cfg)
     return grid
 
 
@@ -2509,38 +2541,43 @@ def select_top_configs(method, loss_history, az_history=None, k=3, vel_scale=Non
 
 def cfg_label(cfg):
     """Short label (see legend). e.g. a=0.20,cz=0.50,s=1.0,p=1.0,at=2.0"""
+    toks = parse_method(cfg['method'])
     s = f"a={cfg['anomaly_thr']:.2f},cz={cfg['centroidZ_thr']:.2f}"
-    if cfg['method'] in ('velocity', 'accel', 'accel_guard_vel'):
+    if 'velocity_weight' in toks:
         s += f",s={cfg['scale']},p={cfg['power']}"
-    if cfg['method'] == 'accel':
+    if 'accel_gate' in toks:
         s += f",at={cfg['accel_thr']}"
-    if cfg['method'] == 'accel_guard_vel':
-        s += f",g={cfg['accel_guard_thr']},buf={cfg['accel_prev_buffer']}"
-    if cfg['method'] == 'accel_weight_thr':
-        s += f",sv={cfg['scale']},pv={cfg['power']},azs={cfg['az_scale']},azp={cfg['az_power']}"
+    if 'accel_weight' in toks:
+        s += f",azs={cfg['az_scale']},azp={cfg['az_power']}"
+    if 'clf_weight' in toks:
+        s += f",clfs={cfg['clf_scale']},clfp={cfg['clf_power']}"
     return s
 
 
 def cfg_full_label(cfg):
     """Full-name label for the print-before-plot blocks."""
-    parts = [f"anomaly_thr={cfg['anomaly_thr']:.2f}", f"centroidZ_thr={cfg['centroidZ_thr']:.2f}"]
-    if cfg['method'] in ('velocity', 'accel', 'accel_guard_vel'):
+    toks = parse_method(cfg['method'])
+    parts = [f"method={cfg['method']}", f"anomaly_thr={cfg['anomaly_thr']:.2f}",
+             f"centroidZ_thr={cfg['centroidZ_thr']:.2f}"]
+    if 'velocity_weight' in toks:
         parts += [f"scale={cfg['scale']}", f"power={cfg['power']}"]
-    if cfg['method'] == 'accel':
+    if 'accel_gate' in toks:
         parts += [f"accel_thr={cfg['accel_thr']}"]
-    if cfg['method'] == 'accel_guard_vel':
-        parts += [f"accel_guard_thr={cfg['accel_guard_thr']}", f"accel_prev_buffer={cfg['accel_prev_buffer']}"]
-    if cfg['method'] == 'accel_weight_thr':
-        parts += [f"vel_scale={cfg['scale']}", f"vel_power={cfg['power']}",
-                  f"az_scale={cfg['az_scale']}", f"az_power={cfg['az_power']}"]
+    if 'accel_weight' in toks:
+        parts += [f"az_scale={cfg['az_scale']}", f"az_power={cfg['az_power']}"]
+    if 'clf_weight' in toks:
+        parts += [f"clf_scale={cfg['clf_scale']}", f"clf_power={cfg['clf_power']}"]
     return ", ".join(parts)
 
 
 def effective_anomaly_thr(cfg, end_win, az_history=None):
-    """Effective (weighted) anomaly threshold at the decision window ending at end_win.
-    drop -> base anomaly_thr (no weighting). Illustration only; detector unchanged."""
+    """Effective (weighted) anomaly threshold at the decision window ending at end_win. No weight
+    token -> base anomaly_thr. Mirrors detect_falls weighting. Illustration only; detector unchanged."""
+    toks = parse_method(cfg['method'])
     base = cfg['anomaly_thr']
-    if cfg['method'] == 'drop':
+    has_vw, has_aw = 'velocity_weight' in toks, 'accel_weight' in toks
+    has_clf = 'clf_weight' in toks
+    if not (has_vw or has_aw or has_clf):
         return base
     start_win = end_win - (win_len - 1)
     if start_win < 0:
@@ -2549,30 +2586,39 @@ def effective_anomaly_thr(cfg, end_win, az_history=None):
     if Z_ref <= 0:
         return base
     t = prediction_gap * 0.1
-    est = centroidZ_history[end_win] + centroidVz_history[end_win] * t
-    if cfg['method'] == 'accel':
-        az = (az_history if az_history is not None else centroidAz_history)[end_win]
-        est += 0.5 * min(max(az, -9.8), 9.8) * t ** 2
-    ratio = max(0.0, (Z_ref - est) / Z_ref)
-    weight = 1 + cfg['scale'] * (ratio ** cfg['power'])
-    if cfg['method'] == 'accel_weight_thr':
+    weight = 1.0
+    if has_vw:
+        est = centroidZ_history[end_win] + centroidVz_history[end_win] * t
+        if 'accel_extrapolation' in toks:
+            az = (az_history if az_history is not None else centroidAz_history)[end_win]
+            est += 0.5 * min(max(az, -9.8), 9.8) * t ** 2
+        ratio = max(0.0, (Z_ref - est) / Z_ref)
+        weight *= 1 + cfg['scale'] * (ratio ** cfg['power'])
+    if has_aw:
         azh = az_history if az_history is not None else centroidAz_history
         az_min = min(azh[max(0, start_win):end_win + 1])
         if not np.isfinite(az_min):
             az_min = 0.0
         sev_az = min(1.0, max(0.0, -min(max(az_min, -9.8), 0.0) / 9.8))
-        weight = weight * (1 + cfg['az_scale'] * (sev_az ** cfg['az_power']))
+        weight *= 1 + cfg['az_scale'] * (sev_az ** cfg['az_power'])
+    if has_clf:
+        weight *= 1 + cfg['clf_scale'] * (clf_score_history[end_win] ** cfg['clf_power'])
     return base / weight
 
 
 def predicted_height(cfg, end_win, az_history=None):
-    """Predicted centroidZ prediction_gap frames ahead (velocity=1st-order, accel=2nd-order).
-    Returns (frame, Z) or None for drop."""
-    if cfg['method'] == 'drop':
+    """Predicted centroidZ prediction_gap frames ahead = the candidate's estimated_Z
+    (velocity_weight adds Vz*t, accel_extrapolation adds 0.5*Az*t**2). Returns (frame, Z), or
+    None when no extrapolation term applies (e.g. bare drop)."""
+    toks = parse_method(cfg['method'])
+    has_vw, has_ae = 'velocity_weight' in toks, 'accel_extrapolation' in toks
+    if not (has_vw or has_ae):
         return None
     t = prediction_gap * 0.1
-    est = centroidZ_history[end_win] + centroidVz_history[end_win] * t
-    if cfg['method'] == 'accel':
+    est = centroidZ_history[end_win]
+    if has_vw:
+        est += centroidVz_history[end_win] * t
+    if has_ae:
         az = (az_history if az_history is not None else centroidAz_history)[end_win]
         est += 0.5 * min(max(az, -9.8), 9.8) * t ** 2
     return (end_win + prediction_gap, est)
@@ -2586,15 +2632,16 @@ def plot_compare_fall(center_frame, end_win, specs, fk, gt_label, title, save_pa
     thr_lines, pred_pts, accel_traces = [], [], {}
     for sp in specs:
         cfg, color, az = sp['cfg'], sp['color'], sp.get('az')
-        if cfg['method'] == 'drop':
+        toks = parse_method(cfg['method'])
+        if not (toks & {'velocity_weight', 'accel_weight', 'clf_weight'}):
             thr_lines.append((cfg['anomaly_thr'], color, f"{sp['label']} base_thr={cfg['anomaly_thr']:.2f}"))
         else:
             eff = effective_anomaly_thr(cfg, end_win, az)
             thr_lines.append((eff, color, f"{sp['label']} eff_thr={eff:.2f}"))
-            ph = predicted_height(cfg, end_win, az)
-            if ph is not None:
-                pred_pts.append((ph[0], ph[1], f"{sp['label']} predicted Z={ph[1]:.2f}m"))
-        if cfg['method'] in ('accel', 'accel_guard_vel', 'accel_weight_thr'):
+        ph = predicted_height(cfg, end_win, az)
+        if ph is not None:
+            pred_pts.append((ph[0], ph[1], f"{sp['label']} predicted Z={ph[1]:.2f}m"))
+        if toks & {'accel_extrapolation', 'accel_gate', 'accel_weight'}:
             accel_traces[f"{sp['label']} Az"] = ((az if az is not None else centroidAz_history), color)
     win_lines = [(start_win, "gray", "win start"), (end_win, "dimgray", "win end")]
     plot_fall_window(gt_frame=center_frame, centroidZ_history=centroidZ_history,
@@ -2682,37 +2729,39 @@ TOP_CONFIGS_BY_GAP = {}      # gap -> {method -> {'F1':[...], 'F2':[...]}}; fill
 
 
 def ensure_selected(method, gap):
-    """Select + cache TOP_CONFIGS_BY_GAP[gap][method] (top-3 by F1 and F2) on demand, and set the
-    global calc/prediction_gap to `gap` so the caller's compare_pair/report use the right gap. For
-    'accel_weight_thr' the velocity factor is fixed to velocity's per-F-metric best (selected first).
-    Lets each comparison section run standalone after SETUP; velocity (or any repeated method) is
-    computed once and reused across whichever sections you run."""
+    """Select + cache TOP_CONFIGS_BY_GAP[gap][canonical method] (top-3 by F1 and F2) on demand, and
+    set the global calc/prediction_gap to `gap`. For any method containing accel_weight the velocity
+    factor is fixed to velocity_weight's per-F-metric best (selected first). Lets each comparison
+    section run standalone after SETUP; a repeated method is computed once and reused."""
     global calc, prediction_gap
     prediction_gap = gap
     calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+    mkey = canonical_method(method)
+    toks = parse_method(mkey)
     g = TOP_CONFIGS_BY_GAP.setdefault(gap, {})
-    if method in g:
-        return g[method]
-    if method == 'accel_weight_thr':
-        velo = ensure_selected('velocity', gap)
+    if mkey in g:
+        return g[mkey]
+    if toks & {'accel_weight', 'clf_weight'}:
+        velo = ensure_selected('velocity_weight', gap)
         prediction_gap = gap
         calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+        az = centroidAz_history if (toks & {'accel_extrapolation', 'accel_gate', 'accel_weight'}) else None
         awt = {}
         for fk in ('F1', 'F2'):
             vb = velo[fk][0]
-            sel = select_top_configs('accel_weight_thr', HVRAE_loss_history, az_history=centroidAz_history,
+            sel = select_top_configs(mkey, HVRAE_loss_history, az_history=az,
                                      vel_scale=vb['scale'], vel_power=vb['power'])
             awt[fk] = sel[fk]
-        g[method] = awt
+        g[mkey] = awt
     else:
-        az = centroidAz_history if method in ('accel', 'accel_guard_vel') else None
-        g[method] = select_top_configs(method, HVRAE_loss_history, az_history=az)
-    return g[method]
+        az = centroidAz_history if (toks & {'accel_extrapolation', 'accel_gate'}) else None
+        g[mkey] = select_top_configs(mkey, HVRAE_loss_history, az_history=az)
+    return g[mkey]
 
 
 # ---- Legend (printed once) ----
 print("=" * 78)
-print("LEGEND  config fields:  a=anomaly_thr  cz=centroidZ_thr  s=scale  p=power  at=accel_thr  g=accel_guard_thr  buf=accel_prev_buffer")
+print("LEGEND  config fields:  a=anomaly_thr  cz=centroidZ_thr  s/p=velocity_weight scale/power  at=accel_gate thr  azs/azp=accel_weight scale/power  clfs/clfp=clf_weight scale/power")
 print("        metrics:        TP=falls caught   FP=false-alarm clusters   FN=falls missed")
 print("        F1/F2:          F-beta (precision=TP/(TP+FP), recall=TP/(TP+FN); F2 weights recall)")
 print("        comparison:     each method's top-1 config (by F1, then by F2) is compared head-to-head")
@@ -2725,13 +2774,13 @@ print("=" * 78)
 # Self-contained: selects (and caches) the methods it needs via ensure_selected; depends on no other section.
 config_results_dv = {}
 for gap in GAPS:
-    velo = ensure_selected('velocity', gap)
+    velo = ensure_selected('velocity_weight', gap)
     drp = ensure_selected('drop', gap)
     print(f"\n################  GAP = {gap}  ################")
     print_top3('drop', drp)
-    print_top3('velocity', velo)
-    config_results_dv[gap] = compare_pair('drop', drp, None, 'velocity', velo, None)
-    report_tpfn(config_results_dv[gap], 'drop', None, 'blue', 'velocity', None, 'green')
+    print_top3('velocity_weight', velo)
+    config_results_dv[gap] = compare_pair('drop', drp, None, 'velocity_weight', velo, None)
+    report_tpfn(config_results_dv[gap], 'drop', None, 'blue', 'velocity_weight', None, 'green')
 
 
 # ----------------------------------------------------------------------------
@@ -2740,11 +2789,11 @@ for gap in GAPS:
 # ===== SECTION: drop <-> velocity (FP) — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # Self-contained: re-derives the comparison via ensure_selected (does not depend on the TP/FN cell).
 for gap in GAPS:
-    velo = ensure_selected('velocity', gap)
+    velo = ensure_selected('velocity_weight', gap)
     drp = ensure_selected('drop', gap)
     print(f"\n################  GAP = {gap}  ################")
-    res = compare_pair('drop', drp, None, 'velocity', velo, None)
-    report_fp(res, 'drop', None, 'blue', 'velocity', None, 'green')
+    res = compare_pair('drop', drp, None, 'velocity_weight', velo, None)
+    report_fp(res, 'drop', None, 'blue', 'velocity_weight', None, 'green')
 
 
 # ----------------------------------------------------------------------------
@@ -2792,8 +2841,8 @@ for gt_hit in demo_falls:
 # ---- Per gap: accel-quad (ensure_selected, cached) vs accel-numeric (own selection) ----
 config_results_qn = {}
 for gap in GAPS:
-    quad = ensure_selected('accel', gap)   # sets calc/prediction_gap=gap; caches the quadratic-Az accel top
-    numeric = select_top_configs('accel', HVRAE_loss_history, az_history=centroidAz_numeric)
+    quad = ensure_selected('velocity_weight+accel_extrapolation+accel_gate', gap)   # sets calc/prediction_gap=gap; caches the quadratic-Az accel top
+    numeric = select_top_configs('velocity_weight+accel_extrapolation+accel_gate', HVRAE_loss_history, az_history=centroidAz_numeric)
     print(f"\n################  GAP = {gap}  ################")
     print_top3('accel (quadratic Az)', quad)
     print_top3('accel (numeric Az)', numeric)
@@ -2810,7 +2859,7 @@ for gap in GAPS:
 # Cell 35
 # ===== SECTION: accel ROC sweep (drop / weighted-velocity / accel) — prereqs: SETUP (cells 1-10) =====
 # --- Cell 34 (B): accel ROC sweep (anomaly-threshold sweep, gap in [2,3,4], HVRAE) ---
-MVP = dict(weighted=True, weight_scale=3.5, weight_power=1.0)  # fixed weighted-velocity baseline
+MVP = dict(weight_scale=3.5, weight_power=1.0)  # fixed weighted-velocity baseline
 # Gate levels reused by cells 33/35/36 selection grid is separate; these are just for the ROC display.
 ACCEL_THR_LEVELS = {'small': 2.0, 'medium': 4.0, 'large': 6.0}
 
@@ -2824,7 +2873,7 @@ for gap in GAPS:
     for at in np.arange(0.0, 9.01, 0.5):
         tpr, fpr = calc.cal_roc_anomaly(
             HVRAE_loss_history, centroidZ_history, gt_start_falls, gt_predict_frames,
-            method='accel', centroidVz_history=centroidVz_history,
+            method='velocity_weight+accel_extrapolation+accel_gate', centroidVz_history=centroidVz_history,
             centroidAz_history=centroidAz_history, accel_thr=(at if at > 0 else None),
             centroidZ_thr=0.6, **MVP)
         cand = [tpr[i] for i in range(len(fpr)) if fpr[i] <= 2]
@@ -2840,19 +2889,19 @@ for gap in GAPS:
 
         tpr, fpr = calc.cal_roc_anomaly(
             HVRAE_loss_history, centroidZ_history, gt_start_falls, gt_predict_frames,
-            method='velocity', centroidVz_history=centroidVz_history, centroidZ_thr=cz_thr, **MVP)
+            method='velocity_weight', centroidVz_history=centroidVz_history, centroidZ_thr=cz_thr, **MVP)
         plt.plot(fpr, tpr, 'b--', linewidth=2, label='weighted-velocity (MVP)')
 
         tpr, fpr = calc.cal_roc_anomaly(
             HVRAE_loss_history, centroidZ_history, gt_start_falls, gt_predict_frames,
-            method='accel', centroidVz_history=centroidVz_history,
+            method='velocity_weight+accel_extrapolation+accel_gate', centroidVz_history=centroidVz_history,
             centroidAz_history=centroidAz_history, accel_thr=None, centroidZ_thr=cz_thr, **MVP)
         plt.plot(fpr, tpr, 'g-', linewidth=2, label='accel #1 (no gate)')
 
         for (name, at), color in zip(ACCEL_THR_LEVELS.items(), ['c', 'm', 'r']):
             tpr, fpr = calc.cal_roc_anomaly(
                 HVRAE_loss_history, centroidZ_history, gt_start_falls, gt_predict_frames,
-                method='accel', centroidVz_history=centroidVz_history,
+                method='velocity_weight+accel_extrapolation+accel_gate', centroidVz_history=centroidVz_history,
                 centroidAz_history=centroidAz_history, accel_thr=at, centroidZ_thr=cz_thr, **MVP)
             plt.plot(fpr, tpr, color=color, linewidth=2, label=f'accel #1+#2 (thr {name}={at})')
 
@@ -2872,9 +2921,9 @@ for gap in GAPS:
 # Cell 36
 # ===== SECTION: classifier (accel-only / mvp-only / both / neither) — prereqs: SETUP + Toolkit (31a) =====
 for gap in GAPS:
-    velo = ensure_selected('velocity', gap)
+    velo = ensure_selected('velocity_weight', gap)
     drp = ensure_selected('drop', gap)
-    acc = ensure_selected('accel', gap)
+    acc = ensure_selected('velocity_weight+accel_extrapolation+accel_gate', gap)
     print(f"\n################  GAP = {gap}  ################")
     dcfg = drp['F1'][0]
     vcfg = velo['F1'][0]
@@ -2910,8 +2959,8 @@ for gap in GAPS:
         print(f"\nSample accel-only fall {rep_hit}:")
         print(f"   velocity: {cfg_full_label(vcfg)}")
         print(f"   accel:    {cfg_full_label(acfg)}")
-        specs = [dict(label='velocity', cfg=vcfg, color='green', az=None),
-                 dict(label='accel', cfg=acfg, color='magenta', az=centroidAz_history)]
+        specs = [dict(label='velocity_weight', cfg=vcfg, color='green', az=None),
+                 dict(label='accel_extrap', cfg=acfg, color='magenta', az=centroidAz_history)]
         plot_compare_fall(rep_hit, rep_hit - prediction_gap, specs, 'F1', gt_label='gt_start_fall',
                           title=f"Accel-only fall {rep_hit} (velocity vs accel)")
     else:
@@ -2925,8 +2974,8 @@ for gap in GAPS:
 # Plots both methods' effective anomaly thresholds, predicted heights (1st-order velocity, 2nd-order
 # accel), pattern-window lines, and the acceleration trace. Thresholds/heights are illustrative.
 for gap in GAPS:
-    velo = ensure_selected('velocity', gap)
-    acc = ensure_selected('accel', gap)
+    velo = ensure_selected('velocity_weight', gap)
+    acc = ensure_selected('velocity_weight+accel_extrapolation+accel_gate', gap)
     print(f"\n################  GAP = {gap}  ################")
     vcfg = velo['F1'][0]
     acfg = acc['F1'][0]
@@ -2949,8 +2998,8 @@ for gap in GAPS:
         print(f"     first det: {vel_near[0] if vel_near else 'none'}, eff_thr={ev:.3f}, predicted Z={pv[1]:.3f} m")
         print(f"  accel    (F1 top1): {cfg_full_label(acfg)}")
         print(f"     first det: {acc_near[0] if acc_near else 'none'}, eff_thr={ea:.3f}, predicted Z={pa[1]:.3f} m")
-        specs = [dict(label='velocity', cfg=vcfg, color='green', az=None),
-                 dict(label='accel', cfg=acfg, color='magenta', az=centroidAz_history)]
+        specs = [dict(label='velocity_weight', cfg=vcfg, color='green', az=None),
+                 dict(label='accel_extrap', cfg=acfg, color='magenta', az=centroidAz_history)]
         plot_compare_fall(gt_hit, end_win, specs, 'F1', gt_label='gt_start_fall',
                           title=f"MVP (velocity, 1st-order) vs Accel (2nd-order) — accel-only fall {gt_hit}",
                           save_path=os.path.join(project_path, 'data', 'DS2', 'accel_demo.png'))
@@ -2964,11 +3013,11 @@ for gap in GAPS:
 # ===== SECTION: accel <-> velocity (TP/FN) — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 config_results_av = {}
 for gap in GAPS:
-    velo = ensure_selected('velocity', gap)
-    acc = ensure_selected('accel', gap)
+    velo = ensure_selected('velocity_weight', gap)
+    acc = ensure_selected('velocity_weight+accel_extrapolation+accel_gate', gap)
     print(f"\n################  GAP = {gap}  ################")
-    config_results_av[gap] = compare_pair('accel', acc, centroidAz_history, 'velocity', velo, None)
-    report_tpfn(config_results_av[gap], 'accel', centroidAz_history, 'magenta', 'velocity', None, 'green')
+    config_results_av[gap] = compare_pair('accel_extrap', acc, centroidAz_history, 'velocity_weight', velo, None)
+    report_tpfn(config_results_av[gap], 'accel_extrap', centroidAz_history, 'magenta', 'velocity_weight', None, 'green')
 
 
 # ----------------------------------------------------------------------------
@@ -2977,37 +3026,16 @@ for gap in GAPS:
 # ===== SECTION: accel <-> velocity (FP) — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # Self-contained: re-derives the comparison via ensure_selected (does not depend on the TP/FN cell).
 for gap in GAPS:
-    velo = ensure_selected('velocity', gap)
-    acc = ensure_selected('accel', gap)
+    velo = ensure_selected('velocity_weight', gap)
+    acc = ensure_selected('velocity_weight+accel_extrapolation+accel_gate', gap)
     print(f"\n################  GAP = {gap}  ################")
-    res = compare_pair('accel', acc, centroidAz_history, 'velocity', velo, None)
-    report_fp(res, 'accel', centroidAz_history, 'magenta', 'velocity', None, 'green')
+    res = compare_pair('accel_extrap', acc, centroidAz_history, 'velocity_weight', velo, None)
+    report_fp(res, 'accel_extrap', centroidAz_history, 'magenta', 'velocity_weight', None, 'green')
 
 
 # ----------------------------------------------------------------------------
 
 # Cell 40
-# ===== SECTION: accel_guard_vel <-> velocity — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
-# accel_guard_vel = velocity (1st-order) detector + an acceleration guard-rail veto: keep a candidate
-# only if some frame in the last accel_prev_buffer frames had Az < -accel_guard_thr (buf=5, thr=2.0).
-config_results_gv = {}
-for gap in GAPS:
-    velo = ensure_selected('velocity', gap)
-    guard = ensure_selected('accel_guard_vel', gap)
-    print(f"\n################  GAP = {gap}  ################")
-    print_top3('accel_guard_vel', guard)
-    print_top3('velocity', velo)
-    config_results_gv[gap] = compare_pair('accel_guard_vel', guard, centroidAz_history,
-                                          'velocity', velo, None)
-    report_tpfn(config_results_gv[gap], 'accel_guard_vel', centroidAz_history, 'purple',
-                'velocity', None, 'green')
-    report_fp(config_results_gv[gap], 'accel_guard_vel', centroidAz_history, 'purple',
-              'velocity', None, 'green')
-
-
-# ----------------------------------------------------------------------------
-
-# Cell 41
 # =====================================================================================
 # P0 DIAGNOSTIC -- does per-point DOPPLER DISPERSION rise BEFORE the body hits the ground,
 # and does it separate fall-onset from VIGOROUS normal motion?
@@ -3167,16 +3195,16 @@ if p0_SHOW_PER_FALL and len(p0_F) > 0:
 
 # ----------------------------------------------------------------------------
 
-# Cell 42
+# Cell 41
 # ===== SECTION: accel_weight_thr <-> velocity — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # accel_weight_thr = velocity detection + a weighted-anomaly threshold = PRODUCT of velocity's drop-ratio
 # weight and an acceleration-severity weight (1 + az_scale*sev_az**az_power), sev_az from min(Az) over the
 # detection pattern. Velocity factor is fixed to velocity's per-F best; the accel factor is swept (handled
-# inside ensure_selected('accel_weight_thr', gap)).
+# inside ensure_selected('velocity_weight+accel_weight', gap)).
 config_results_awt = {}
 for gap in GAPS:
-    velo = ensure_selected('velocity', gap)
-    awt = ensure_selected('accel_weight_thr', gap)
+    velo = ensure_selected('velocity_weight', gap)
+    awt = ensure_selected('velocity_weight+accel_weight', gap)
     print(f"\n################  GAP = {gap}  ################")
 
     # Az-window diagnostic: does a fall-like (downward) Az land in the weighted-anomaly's reach?
@@ -3192,11 +3220,168 @@ for gap in GAPS:
     print(f"  Az-window diagnostic: {n_fall_like}/{len(gt_start_falls)} GT falls show a fall-like trough "
           f"(sev_az >= 0.2) within the weighted-anomaly window — if low, accel can't help by construction.")
 
-    print_top3('accel_weight_thr', awt)
-    print_top3('velocity', velo)
-    config_results_awt[gap] = compare_pair('accel_weight_thr', awt, centroidAz_history,
-                                           'velocity', velo, None)
-    report_tpfn(config_results_awt[gap], 'accel_weight_thr', centroidAz_history, 'teal',
-                'velocity', None, 'green')
-    report_fp(config_results_awt[gap], 'accel_weight_thr', centroidAz_history, 'teal',
-              'velocity', None, 'green')
+    print_top3('accel_weight', awt)
+    print_top3('velocity_weight', velo)
+    config_results_awt[gap] = compare_pair('accel_weight', awt, centroidAz_history,
+                                           'velocity_weight', velo, None)
+    report_tpfn(config_results_awt[gap], 'accel_weight', centroidAz_history, 'teal',
+                'velocity_weight', None, 'green')
+    report_fp(config_results_awt[gap], 'accel_weight', centroidAz_history, 'teal',
+              'velocity_weight', None, 'green')
+
+
+# ----------------------------------------------------------------------------
+
+# Cell 42
+# ===== SECTION: Doppler onset classifier (clf_weight) — prereqs: SETUP (cells 1-10) =====
+# Leakage-free per-frame fall-onset probability `clf_score_history`, consumed by the clf_weight
+# token to scale the effective anomaly threshold. Padding-immune Doppler features; out-of-fold
+# GroupKFold-by-event so every score comes from a model that never saw that fall (stride-1 windows
+# overlap 9/10 frames, so a random split would leak). Negatives are DS2-normal only (domain-matched).
+from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import StandardScaler
+from sklearn.model_selection import GroupKFold
+from sklearn.metrics import roc_auc_score
+
+CLF_LOWER_BOUND = 5      # pre-impact onset window is [F-CLF_LOWER_BOUND, F-1]
+CLF_GUARD       = 20     # frames each side of a fall quarantined into its event group
+CLF_DOP         = 3      # Doppler channel index in (delta_x, delta_y, z, Doppler)
+CLF_K           = 5      # GroupKFold folds
+
+_cd   = np.array(inferencedata)                                       # (N, 10, 64, 4)
+clf_N = _cd.shape[0]
+_F    = np.asarray(sorted(int(f) for f in gt_start_falls), dtype=int) # impact frames
+_ong  = set(int(x) for x in gt_predict_frames)                        # on-ground mask
+
+# --- features (padding-immune; same Doppler dispersion the P0 cell validates) ---
+_pf_std   = _cd[:, :, :, CLF_DOP].std(axis=2)                         # (N, 10) per-frame std
+clf_disp  = _pf_std.mean(axis=1)
+_tc       = np.arange(_pf_std.shape[1]) - (_pf_std.shape[1] - 1) / 2.0
+clf_slope = (_pf_std * _tc).sum(axis=1) / (_tc ** 2).sum()
+clf_vz    = np.asarray(centroidVz_history, dtype=float)
+CLF_FEATS = ['disp', 'slope', 'centroidVz']
+clf_X     = np.column_stack([clf_disp, clf_slope, clf_vz])
+
+# --- labels: 1 = pre-impact onset [F-lb, F-1]; 0 = clean DS2-normal; -1 = excluded (ambiguous) ---
+clf_y = np.full(clf_N, -1, dtype=int)
+_near = np.zeros(clf_N, dtype=bool)
+for f in _F:
+    _near[max(0, int(f) - CLF_GUARD): min(clf_N, int(f) + CLF_GUARD + 1)] = True
+for i in range(clf_N):
+    if (not _near[i]) and (i not in _ong):
+        clf_y[i] = 0
+for f in _F:
+    for i in range(int(f) - CLF_LOWER_BOUND, int(f)):
+        if 0 <= i < clf_N and i not in _ong:
+            clf_y[i] = 1
+
+# --- groups: connected fall-regions (incl. guard) merge into one group; each normal stretch is its
+# own group. Contiguous-block assignment guarantees a fall's onset is never split across groups
+# (which would leak) and that every index belongs to exactly one group. ---
+_isfall = np.zeros(clf_N, dtype=bool)
+for f in _F:
+    lo = max(0, int(f) - CLF_GUARD)
+    hi = int(f)
+    while (hi + 1) in _ong:
+        hi += 1
+    hi = min(clf_N - 1, hi + CLF_GUARD)
+    _isfall[lo:hi + 1] = True
+clf_groups = np.full(clf_N, -1, dtype=int)
+_gid = 0
+i = 0
+while i < clf_N:
+    j = i
+    while j < clf_N and _isfall[j] == _isfall[i]:
+        j += 1
+    clf_groups[i:j] = _gid
+    _gid += 1
+    i = j
+assert (clf_groups >= 0).all(), "every index must belong to a group"
+
+# --- out-of-fold prediction: train on labeled-train, score ALL held-out indices ---
+def _make_clf():
+    return LogisticRegression(penalty='elasticnet', solver='saga', l1_ratio=0.5, C=1.0,
+                              class_weight='balanced', max_iter=5000)
+
+_labeled = clf_y >= 0
+clf_score_arr = np.zeros(clf_N)
+for _tr, _te in GroupKFold(n_splits=CLF_K).split(np.arange(clf_N), groups=clf_groups):
+    _trl = _tr[_labeled[_tr]]
+    _scaler = StandardScaler().fit(clf_X[_trl])
+    _m = _make_clf().fit(_scaler.transform(clf_X[_trl]), clf_y[_trl])
+    clf_score_arr[_te] = _m.predict_proba(_scaler.transform(clf_X[_te]))[:, 1]
+clf_score_history = clf_score_arr.tolist()   # <-- global consumed by the clf_weight token
+
+# --- diagnostics: OOF AUC, train-vs-OOF gap (overfit), coefficients ---
+_pre  = np.array([i for f in _F for i in range(int(f) - CLF_LOWER_BOUND, int(f)) if 0 <= i < clf_N])
+_norm = np.where(clf_y == 0)[0]
+_bulk = np.abs(_cd[:, :, :, CLF_DOP]).mean(axis=(1, 2))
+_vig  = _norm[_bulk[_norm] >= np.percentile(_bulk[_norm], 66)]
+def _auc(scores, pos, neg):
+    return roc_auc_score(np.r_[np.ones(len(pos)), np.zeros(len(neg))], np.r_[scores[pos], scores[neg]])
+_sc_all = StandardScaler().fit(clf_X[_labeled])
+_m_all  = _make_clf().fit(_sc_all.transform(clf_X[_labeled]), clf_y[_labeled])
+_insample = _m_all.predict_proba(_sc_all.transform(clf_X))[:, 1]
+_oof_auc, _tr_auc = _auc(clf_score_arr, _pre, _vig), _auc(_insample, _pre, _vig)
+print("=" * 80)
+print("clf_weight onset classifier  |  leakage-free OOF GroupKFold-by-event")
+print("=" * 80)
+print(f"N={clf_N}  falls={len(_F)}  positives={int((clf_y == 1).sum())}  "
+      f"negatives={int((clf_y == 0).sum())}  excluded={int((clf_y == -1).sum())}  groups={_gid}")
+print(f"OOF   AUC  pre vs vigorous-normal = {_oof_auc:.3f}   pre vs all-normal = {_auc(clf_score_arr, _pre, _norm):.3f}")
+print(f"train AUC  pre vs vigorous-normal = {_tr_auc:.3f}   (train-OOF gap = {_tr_auc - _oof_auc:+.3f}; large gap => overfit)")
+print("coefficients (standardized): " + ", ".join(f"{k}={v:+.3f}" for k, v in zip(CLF_FEATS, _m_all.coef_[0])))
+print("=" * 80)
+
+# ----------------------------------------------------------------------------
+
+# Cell 43
+# ===== SECTION: clf_weight <-> velocity_weight (eval + lead-time) — prereqs: SETUP + Toolkit (31a) + clf_weight classifier cell =====
+# velocity_weight+clf_weight = velocity detection + effective-anomaly threshold = PRODUCT of velocity's
+# drop-ratio weight and a clf onset-probability weight (1 + clf_scale*clf_score**clf_power). Velocity
+# factor pinned to velocity's per-F best; the clf factor is swept (inside ensure_selected). Reports the
+# per-TP lead-time and an event-level bootstrap TPR CI (the earliness evidence).
+assert 'clf_score_history' in globals(), "run the clf_weight classifier cell first (it defines clf_score_history)"
+
+def _lead_tpr_ci(cfg, gap, n_boot=2000, seed=0):
+    """Per-TP lead-time (frames before impact) + event-level bootstrap TPR 95% CI for one config."""
+    dets, tp, fp, fn = run_config(HVRAE_loss_history, cfg)
+    Fs = [int(x) for x in gt_start_falls]
+    tp_set = set(tp)
+    caught = np.array([1.0 if k in tp_set else 0.0 for k in range(len(Fs))])
+    leads = []
+    for k in tp_set:
+        F = Fs[k]; lo, hi = F - 5, F - gap            # the causal pre-impact TP window
+        din = [d for d in dets if lo <= d <= hi]
+        if din:
+            leads.append(F - min(din))                # earliest in-window detection = max lead
+    leads = np.array(leads, dtype=float)
+    rng = np.random.default_rng(seed)
+    boot = np.array([caught[rng.integers(0, len(caught), len(caught))].mean() for _ in range(n_boot)])
+    ci = np.percentile(boot, [2.5, 97.5])
+    return dict(tp=len(tp), fp=len(fp), fn=len(fn), tpr=float(caught.mean()), ci=ci,
+                lead_mean=(float(leads.mean()) if len(leads) else float('nan')),
+                lead_med=(float(np.median(leads)) if len(leads) else float('nan')),
+                lead_rng=((float(leads.min()), float(leads.max())) if len(leads) else (float('nan'), float('nan'))),
+                n_lead=len(leads))
+
+config_results_clf = {}
+for gap in GAPS:
+    velo = ensure_selected('velocity_weight', gap)
+    clfm = ensure_selected('velocity_weight+clf_weight', gap)
+    print(f"\n################  GAP = {gap}  ################")
+    print_top3('velocity_weight+clf_weight', clfm)
+    print_top3('velocity_weight', velo)
+
+    # earliness: lead-time distribution + event-level bootstrap TPR CI at each method's F1-top-1 config
+    print("  --- lead-time (frames before impact) + event-level bootstrap TPR 95% CI [F1-top1] ---")
+    for lbl, top in [('velocity_weight', velo), ('velocity_weight+clf_weight', clfm)]:
+        s = _lead_tpr_ci(top['F1'][0], gap)
+        print(f"  [{lbl:26s}] TP={s['tp']:2d} FP={s['fp']:2d} FN={s['fn']:2d}  "
+              f"TPR={s['tpr']:.3f} (CI {s['ci'][0]:.3f}-{s['ci'][1]:.3f})  "
+              f"lead frames: mean={s['lead_mean']:.2f} med={s['lead_med']:.2f} "
+              f"range=[{s['lead_rng'][0]:.0f},{s['lead_rng'][1]:.0f}] (n={s['n_lead']})")
+
+    config_results_clf[gap] = compare_pair('clf_weight', clfm, None, 'velocity_weight', velo, None)
+    report_tpfn(config_results_clf[gap], 'clf_weight', None, 'purple', 'velocity_weight', None, 'green')
+    report_fp(config_results_clf[gap], 'clf_weight', None, 'purple', 'velocity_weight', None, 'green')

@@ -42,22 +42,28 @@ The key fix vs. the previous version: FP previously used a narrow time window an
 
 ---
 
-## Weighted anomaly detection (`method='velocity'` only)
+## Composable detection tokens
 
-When `weighted=True`, the effective anomaly threshold is reduced proportionally to how far the estimated centroidZ has dropped from the person's standing height at the start of the detection window:
+A "method" is no longer a fixed name but a `+`-joined set of orthogonal **component tokens**, parsed once by `parse_method()` (unknown tokens raise `ValueError` — old names like `'velocity'`/`'accel'` are intentionally rejected; `canonical_method()` returns the order-independent string used for labels and caches). Bare `''` / `'none'` / `'drop'` is the base detector (raw centroidZ drop + binary anomaly). The tokens and their full algebra (candidate terms, gate, weights) are documented in [acceleration_method.md](acceleration_method.md); the weighted-anomaly piece that originated here is summarized below.
+
+## Weighted anomaly detection (`velocity_weight` / `accel_weight`)
+
+The `velocity_weight` token does double duty: it extrapolates the candidate (`estimated_Z += Vz·t`) **and** reduces the effective anomaly threshold in proportion to how far the estimated centroidZ has dropped from the person's standing height at the start of the detection window:
 
 ```
 Z_ref = centroidZ_history[start_win]
-estimated_Z = centroidZ_history[j] + centroidVz_history[j] * prediction_gap * frame_duration
-ratio = max(0, (Z_ref - estimated_Z) / Z_ref)
-weight = 1 + scale * ratio^power
-effective_threshold = threshold / weight
+est_j = centroidZ_history[j] + centroidVz_history[j] * prediction_gap * frame_duration
+        (+ 0.5 * clip(Az[j], ±g_clamp) * t**2   if accel_extrapolation is also present)
+ratio = max(0, (Z_ref - est_j) / Z_ref)
+weight = 1 + weight_scale * ratio^weight_power
+effective_threshold = anomaly_thr / weight
 ```
 
 - `Z_ref` is per-window (not a global constant) -- it's the height before each potential fall began
-- `scale` (default 1.0): controls maximum extra weight; when estimated_Z = 0, weight = 1 + scale
-- `power` (default 1.0): 1 = linear, 2 = quadratic relationship between drop ratio and weight
-- When `weighted=False` (default) or `method='drop'`, the original binary anomaly check is used -- all existing callers are unaffected
+- `weight_scale` (default 1.0): controls maximum extra weight; `weight_scale=0` makes `velocity_weight` an *unweighted* velocity-extrapolated detector (weight ≡ 1, binary anomaly check)
+- `weight_power` (default 1.0): 1 = linear, 2 = quadratic relationship between drop ratio and weight
+- the `accel_weight` token multiplies in a second factor `1 + az_scale * sev_az^az_power` (severity from `min Az` over the detection pattern); the two factors multiply when both tokens are present -- see [acceleration_method.md](acceleration_method.md)
+- with no weight token present (e.g. bare `drop`, or `accel_extrapolation` / `accel_gate` alone), the original binary anomaly check is used
 
 ---
 
@@ -66,7 +72,7 @@ effective_threshold = threshold / weight
 - `cal_roc_anomaly` sweeps anomaly threshold (fixed `centroidZ_thr=0.6`)
 - `cal_roc_centroid` sweeps centroidZ threshold (fixed `anomaly_thr=5`)
 - Both accept `gt_predict_frames` for proper FP filtering
-- Both forward `weighted`, `weight_scale`, `weight_power` to `detect_falls`
+- Both forward `method`, `weight_scale`, `weight_power`, `accel_thr`, `g_clamp`, `az_scale`, `az_power` to `detect_falls` (the old `weighted` flag and the `accel_prev_buffer` / `accel_guard_thr` guard parameters were removed; weighting is driven purely by token presence)
 - Plots: TPR-vs-FP ROC, TP-vs-FP count, TPR-vs-threshold, FP-vs-threshold
 
 ---

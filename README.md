@@ -12,9 +12,10 @@ mmPredict extends the [mmFall](https://github.com/radar-lab/mmfall) project (pap
 ## What mmPredict adds
 
 - **`compute_metric_early_predict`** — causal, predictive evaluator using a backward-looking 10-frame window (detection fires at the *end* of the window, so the decision uses only past frames). Detections are clustered, and a cluster counts as a TP only if it fires in the pre-fall window `[GT - lower_bound, GT - prediction_gap]` (default `lower_bound=5`) — i.e. strictly *before* the fall lands, rewarding early prediction. FP counting uses a ground-truth fall-region mask, so detections that occur *during* a real fall are not penalized.
-- **Velocity-based extrapolation** (`method='velocity'`) — uses centroidZ velocity to predict where the person will be `prediction_gap` frames in the future, enabling detection before the fall completes.
-- **Weighted anomaly detection** (`weighted=True`) — lowers the effective anomaly threshold proportionally to the severity of the predicted fall, improving sensitivity to large predicted drops.
-- **Acceleration-based prediction** (`method='accel'`) — second-order (constant-acceleration) extrapolation of centroidZ plus an acceleration gate, for earlier detection and fewer false alarms from controlled descents. See [src/acceleration_method.md](src/acceleration_method.md).
+- **Composable detection tokens** — instead of a fixed `method` name, the detector is built from `+`-joined component tokens (e.g. `method='velocity_weight+accel_extrapolation+accel_gate'`), parsed once by `parse_method()`. Every combination is reachable — a weight on its own, an extrapolation term without a gate, and so on.
+- **Velocity extrapolation + drop-ratio weighting** (`velocity_weight`) — extrapolates centroidZ by `Vz·t` for the candidate drop test **and** lowers the effective anomaly threshold proportionally to the predicted drop, enabling earlier, more sensitive detection.
+- **Acceleration tokens** (`accel_extrapolation`, `accel_gate`, `accel_weight`) — second-order (`½·Az·t²`) extrapolation, a free-fall acceleration gate, and an acceleration-severity anomaly weight, for earlier detection and fewer false alarms from controlled descents. See [src/acceleration_method.md](src/acceleration_method.md).
+- **Supervised Doppler-onset weight** (`clf_weight`) — a leakage-free, per-frame fall-onset probability learned from per-point Doppler dispersion (out-of-fold GroupKFold logistic on DS2), used to lower the effective anomaly threshold where an onset is detected. Improves early-detection TPR/FP within velocity's horizon. See [src/clf_weight.md](src/clf_weight.md).
 
 See [src/compute_metric_early_predict.md](src/compute_metric_early_predict.md) for the full algorithm description.
 
@@ -80,26 +81,41 @@ Adapts the base algorithm into a causal, predictive detector. Construct it as `c
 - **TP matching is one-sided and pre-fall**: a clustered detection counts as TP only if it lands in `[GT - lower_bound, GT - prediction_gap]`, strictly before the fall (one TP per GT fall; rewards early prediction).
 - **FP filtering**: non-TP clusters that overlap a real fall region (`gt_predict_frames`, derived from `DS2_PREDICT`) are ignored rather than penalized as false alarms.
 
-Four detection methods via `method=` parameter:
-- `method='drop'`: checks if centroidZ dropped by threshold within the backward window (same logic as base, but causal)
-- `method='velocity'`: uses centroidZ velocity to **predict** where the person will be `prediction_gap` frames in the future, enabling earlier detection by extrapolating current downward motion
-- `method='accel'`: second-order (constant-acceleration) extrapolation — adds a `½·Az·t²` term so the predicted drop anticipates growing downward velocity (earlier detection), plus an optional acceleration gate (`accel_thr`) that requires fall-like downward acceleration near the decision frame (rejects controlled descents). With `Az ≡ 0` it reduces exactly to `method='velocity'`. See [src/acceleration_method.md](src/acceleration_method.md).
-- `method='accel_guard_vel'`: the velocity (1st-order) detector **plus an acceleration guard-rail** — a candidate is kept only if some frame in the last `accel_prev_buffer` frames (default 5) had `Az < -accel_guard_thr` (default 2.0). A pure veto to cut false alarms from steady/controlled descents while keeping the same true falls. Use this instead of `accel` when the 2nd-order term doesn't help (steady decline at gap 2–3). See [src/acceleration_method.md](src/acceleration_method.md).
+### Composable detection tokens
 
-### Weighted anomaly detection (`method='velocity'` and `method='accel'`)
+Instead of one fixed `method` name, the detector is assembled from `+`-joined **component tokens** (parsed by `parse_method()`; `canonical_method()` gives an order-independent key for labels/caches). Any combination is valid:
 
-When `weighted=True`, the effective anomaly threshold is lowered proportionally to the severity of the predicted fall:
+| token | candidate (drop test) | anomaly threshold | filter |
+|---|---|---|---|
+| *(none)* — `drop`/`none`/`''` | raw `Z[end]` drop | binary `loss ≥ thr` | — |
+| `velocity_weight` | adds `Vz·t` | weighted `× (1 + scale·ratio^power)` | — |
+| `accel_extrapolation` | adds `½·clip(Az)·t²` | (also enters the velocity_weight ratio) | — |
+| `accel_weight` | — | weighted `× (1 + az_scale·sev^az_power)`, severity from min `Az` | — |
+| `accel_gate` | — | — | require `min Az ≤ −accel_thr` over the recent window |
+| `clf_weight` | — | weighted `× (1 + clf_scale·clf_score^clf_power)`, `clf_score` = supervised onset prob | — |
+
+The candidate drop test is `Z[start_win] − estimated_Z ≥ centroidZ_thr`, where `estimated_Z = Z[end_win]` plus the `Vz·t` term (if `velocity_weight`) and the `½·clip(Az)·t²` term (if `accel_extrapolation`). Examples:
+
+- `method='drop'` (or `''`): raw centroidZ drop + binary anomaly — the causal analogue of the base detector.
+- `method='velocity_weight'`: velocity-extrapolated candidate + drop-ratio-weighted anomaly threshold (earlier, more sensitive detection). Setting `weight_scale=0` recovers an unweighted velocity-extrapolated detector.
+- `method='velocity_weight+accel_extrapolation+accel_gate'`: second-order extrapolation (the `½·Az·t²` term anticipates growing downward velocity) plus a free-fall gate that rejects controlled descents. With `Az ≡ 0` it reduces exactly to `velocity_weight`.
+- `method='velocity_weight+accel_weight'`: the anomaly threshold is the **product** of the velocity drop-ratio weight and an acceleration-severity weight — the bar drops further only where a predicted drop and a fall-like downward acceleration co-occur.
+
+See [src/acceleration_method.md](src/acceleration_method.md) for the acceleration tokens in full.
+
+### Anomaly-threshold weighting
+
+`velocity_weight` lowers the effective anomaly threshold in proportion to the predicted drop:
 
 ```
-Z_ref = centroidZ_history[start_win]       # standing height before the fall
-estimated_Z = centroidZ[j] + centroidVz[j] * prediction_gap * frame_duration
-
-ratio = max(0, (Z_ref - estimated_Z) / Z_ref)
-weight = 1 + scale * ratio^power
-effective_threshold = threshold / weight
+Z_ref = centroidZ_history[start_win]            # standing height before the fall
+est_j = centroidZ[j] + centroidVz[j]·t          # (+ ½·clip(Az[j])·t²  if accel_extrapolation)
+ratio = max(0, (Z_ref - est_j) / Z_ref)
+weight = 1 + weight_scale · ratio^weight_power
+effective_threshold = anomaly_thr / weight
 ```
 
-A larger predicted drop from the person's own starting height produces a higher weight, lowering the anomaly threshold needed to confirm the fall. Parameters `scale` and `power` control the strength and shape of this relationship. `method='accel'` reuses this same drop-ratio weighting (an acceleration-aware severity term is left as future work).
+`accel_weight` multiplies in a second factor `1 + az_scale·sev^az_power`, where `sev` is the g-normalized magnitude of the strongest downward `Az` over the detection pattern (free-fall → 1, non-downward → 0). When both weight tokens are present the two factors multiply. A larger predicted drop — and, with `accel_weight`, a more free-fall-like acceleration — lowers the threshold needed to confirm a fall.
 
 ### Ground-truth preprocessing (DS2)
 
@@ -122,4 +138,4 @@ The notebook includes ROC curves comparing all three models across:
 - Weighted vs unweighted anomaly detection with various (power, scale) configurations
 - Acceleration-based detection (second-order extrapolation + gate) vs weighted-velocity, with per-fall TP/FN and false-positive disagreement analysis
 
-In the notebook's milestone-3 demo cells, `method='drop'` is labeled **Basic-Algorithm** and weighted `method='velocity'` is labeled **MVP-Algorithm**.
+In the notebook's milestone-3 demo cells, `method='drop'` is labeled **Basic-Algorithm** and `method='velocity_weight'` is labeled **MVP-Algorithm**.
