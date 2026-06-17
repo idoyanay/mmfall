@@ -941,17 +941,23 @@ class compute_metric_early_predict:
                     sev_az = min(1.0, max(0.0, -min(max(az_min, -g_clamp), 0.0) / g_clamp))
                     weight_az = 1 + scale_accel * sev_az
                 Z_ref = centroidZ_history[det_start_win]
+                # velocity drop-ratio: ONE value per candidate from the candidate's own predicted drop
+                # (est at end_win=det, incl. the accel-extrapolation term if active), constant over the
+                # backward window. KEEP IN SYNC with the main anomaly-filter block below.
+                weight_vel = 1.0
+                if wtd and use_vel and Z_ref > 0:
+                    est = centroidZ_history[det] + centroidVz_history[det] * t
+                    if use_accel_ex:
+                        est += 0.5 * min(max(centroidAz_history[det], -g_clamp), g_clamp) * t ** 2
+                    ratio = max(0, (Z_ref - est) / Z_ref)
+                    weight_vel = 1 + weight_scale * (ratio ** weight_power)
                 best = float('-inf')
                 for j in range(dws, dwe + 1):
                     weight = 1.0
                     if wtd:
                         if Z_ref > 0:
                             if use_vel:
-                                est_j = centroidZ_history[j] + centroidVz_history[j] * t
-                                if use_accel_ex:
-                                    est_j += 0.5 * min(max(centroidAz_history[j], -g_clamp), g_clamp) * t ** 2
-                                ratio = max(0, (Z_ref - est_j) / Z_ref)
-                                weight *= 1 + weight_scale * (ratio ** weight_power)
+                                weight *= weight_vel
                             if use_accel_wt:
                                 weight *= weight_az
                         if use_clf_wt:
@@ -983,17 +989,23 @@ class compute_metric_early_predict:
                         az_min = 0.0
                     sev_az = min(1.0, max(0.0, -min(max(az_min, -g_clamp), 0.0) / g_clamp))
                     weight_az = 1 + scale_accel * sev_az
+                # velocity drop-ratio: ONE value per candidate from the candidate's own predicted drop
+                # (estimated_Z at end_win=det, incl. the accel-extrapolation term if active), constant over
+                # the backward anomaly window -- matches candidate generation and effective_anomaly_thr.
+                # KEEP IN SYNC with the return_scores block above.
+                weight_vel = 1.0
+                if use_vel and Z_ref > 0:
+                    est = centroidZ_history[det] + centroidVz_history[det] * t
+                    if use_accel_ex:
+                        est += 0.5 * min(max(centroidAz_history[det], -g_clamp), g_clamp) * t ** 2
+                    ratio = max(0, (Z_ref - est) / Z_ref)
+                    weight_vel = 1 + weight_scale * (ratio ** weight_power)
                 passed = False
                 for j in range(detection_window_start, detection_window_end + 1):
                     weight = 1.0
                     if Z_ref > 0:
                         if use_vel:
-                            # ratio mirrors the candidate's estimated_Z (incl. the accel term if active)
-                            est_j = centroidZ_history[j] + centroidVz_history[j] * t
-                            if use_accel_ex:
-                                est_j += 0.5 * min(max(centroidAz_history[j], -g_clamp), g_clamp) * t ** 2
-                            ratio = max(0, (Z_ref - est_j) / Z_ref)
-                            weight *= 1 + weight_scale * (ratio ** weight_power)
+                            weight *= weight_vel
                         if use_accel_wt:
                             weight *= weight_az
                     if use_clf_wt:
@@ -3108,6 +3120,7 @@ p0_PREDICTION_GAP = 2
 p0_EVENT_WIN      = 25     # frames each side of impact for the trajectory plots
 p0_NORMAL_GUARD   = 25     # a "normal" index must be at least this far from any impact frame
 p0_VIG_PCTILE     = 66     # "vigorous normal" = normals above this percentile of bulk motion
+p0_QUIET_PCTILE   = 34     # "quiet normal"    = normals below this percentile of bulk motion
 p0_DOP            = 3      # Doppler channel index in (delta_x, delta_y, z, Doppler)
 p0_SHOW_PER_FALL  = True   # render the per-fall trajectory grid (first p0_MAX_GRID falls)
 p0_MAX_GRID       = 9
@@ -3140,6 +3153,8 @@ p0_pre  = np.array(p0_pre, dtype=int)
 p0_ongi = np.array(sorted(i for i in p0_ong if 0 <= i < p0_N), dtype=int)
 p0_cut  = np.percentile(p0_bulk[p0_norm], p0_VIG_PCTILE)
 p0_vig  = p0_norm[p0_bulk[p0_norm] >= p0_cut]
+p0_cut_lo = np.percentile(p0_bulk[p0_norm], p0_QUIET_PCTILE)
+p0_quiet  = p0_norm[p0_bulk[p0_norm] <= p0_cut_lo]   # bottom-tail hard negative (disjoint from p0_vig)
 
 # --- rank-based AUC (Mann-Whitney), pure numpy with tie averaging ---
 def p0_avg_ranks(v):
@@ -3167,28 +3182,33 @@ print("=" * 80)
 print("P0 DIAGNOSTIC  |  Doppler dispersion as an EARLY (pre-impact) fall signal")
 print("=" * 80)
 print(f"falls={len(p0_F)}  pre-impact idx={len(p0_pre)}  on-ground idx={len(p0_ongi)}  "
-      f"normal idx={len(p0_norm)}  vigorous-normal idx={len(p0_vig)}")
+      f"normal idx={len(p0_norm)}  vigorous-normal idx={len(p0_vig)}  quiet-normal idx={len(p0_quiet)}")
 print(f"pre-impact window = [F-{p0_LOWER_BOUND}, F-{p0_PREDICTION_GAP}]  "
       f"(lead-time {p0_PREDICTION_GAP}..{p0_LOWER_BOUND} frames before impact)")
 print("-" * 80)
 for p0_name, p0_feat in [("disp (magnitude)", p0_disp), ("disp_slope (onset rate)", p0_slope)]:
-    p0_a_vig = p0_auc(p0_feat[p0_pre], p0_feat[p0_vig])
-    p0_a_all = p0_auc(p0_feat[p0_pre], p0_feat[p0_norm])
-    p0_d_vig = p0_cohen_d(p0_feat[p0_pre], p0_feat[p0_vig])
+    p0_a_vig   = p0_auc(p0_feat[p0_pre], p0_feat[p0_vig])
+    p0_a_quiet = p0_auc(p0_feat[p0_pre], p0_feat[p0_quiet])
+    p0_a_all   = p0_auc(p0_feat[p0_pre], p0_feat[p0_norm])
+    p0_d_vig   = p0_cohen_d(p0_feat[p0_pre], p0_feat[p0_vig])
     print(f"{p0_name:24s}  AUC(pre vs vigorous-normal)={p0_a_vig:.3f}   "
+          f"AUC(pre vs quiet-normal)={p0_a_quiet:.3f}   "
           f"AUC(pre vs all-normal)={p0_a_all:.3f}   Cohen_d(vs vig)={p0_d_vig:+.2f}")
 print("-" * 80)
 p0_cz_pre = float(np.nanmean(p0_cz[p0_pre])); p0_cz_ong = float(np.nanmean(p0_cz[p0_ongi]))
 print(f"mean centroidZ: pre-impact={p0_cz_pre:.3f} m   on-ground={p0_cz_ong:.3f} m   "
       f"(pre-impact should still be ~upright if the signal is genuinely EARLY)")
-p0_head = p0_auc(p0_disp[p0_pre], p0_disp[p0_vig])
+p0_head_vig   = p0_auc(p0_disp[p0_pre], p0_disp[p0_vig])
+p0_head_quiet = p0_auc(p0_disp[p0_pre], p0_disp[p0_quiet])
+p0_head       = min(p0_head_vig, p0_head_quiet)   # verdict on the HARDER tail (worst-case separation)
 if p0_head >= 0.70:
     p0_verdict = "STRONG -- thesis supported; proceed to method='score' + logistic onset model"
 elif p0_head >= 0.60:
     p0_verdict = "MODERATE/WEAK -- signal exists but marginal; expect limited gains"
 else:
     p0_verdict = "NO pre-impact separation -- Doppler dispersion does NOT lead the drop; reconsider"
-print(f"VERDICT (disp, pre vs vigorous-normal AUC={p0_head:.3f}):  {p0_verdict}")
+print(f"VERDICT (disp, pre vs vigorous={p0_head_vig:.3f} / quiet={p0_head_quiet:.3f}, "
+      f"min={p0_head:.3f}):  {p0_verdict}")
 print("=" * 80)
 
 # --- plot 1: event-aligned average trajectory (the make-or-break visual) ---
@@ -3215,6 +3235,7 @@ plt.tight_layout(); plt.show()
 
 # --- plot 2: dispersion distribution by group ---
 p0_groups = [("normal", p0_disp[p0_norm]), ("vigorous\nnormal", p0_disp[p0_vig]),
+             ("quiet\nnormal", p0_disp[p0_quiet]),
              ("pre-impact", p0_disp[p0_pre]), ("on-ground", p0_disp[p0_ongi])]
 plt.figure(figsize=(8, 4))
 plt.boxplot([g for _, g in p0_groups], labels=[n for n, _ in p0_groups], showfliers=False)
@@ -3366,19 +3387,23 @@ _pre  = np.array([i for f in _F for i in range(int(f) - CLF_LOWER_BOUND, int(f))
 _norm = np.where(clf_y == 0)[0]
 _bulk = np.abs(_cd[:, :, :, CLF_DOP]).mean(axis=(1, 2))
 _quiet  = _norm[_bulk[_norm] <= np.percentile(_bulk[_norm], 34)]   # LOW-motion normals: pre-impact resembles quiescent (not vigorous) motion
+_vig    = _norm[_bulk[_norm] >= np.percentile(_bulk[_norm], 66)]   # HIGH-motion normals (top 34%): the original vigorous hard-negative
 def _auc(scores, pos, neg):
     return roc_auc_score(np.r_[np.ones(len(pos)), np.zeros(len(neg))], np.r_[scores[pos], scores[neg]])
 _sc_all = StandardScaler().fit(clf_X[_labeled])
 _m_all  = _make_clf().fit(_sc_all.transform(clf_X[_labeled]), clf_y[_labeled])
 _insample = _m_all.predict_proba(_sc_all.transform(clf_X))[:, 1]
-_oof_auc, _tr_auc = _auc(clf_score_arr, _pre, _quiet), _auc(_insample, _pre, _quiet)
+_oof_vig,   _tr_vig   = _auc(clf_score_arr, _pre, _vig),   _auc(_insample, _pre, _vig)
+_oof_quiet, _tr_quiet = _auc(clf_score_arr, _pre, _quiet), _auc(_insample, _pre, _quiet)
+_oof_all              = _auc(clf_score_arr, _pre, _norm)
 print("=" * 80)
 print("clf_weight onset classifier  |  leakage-free OOF GroupKFold-by-event")
 print("=" * 80)
 print(f"N={clf_N}  falls={len(_F)}  positives={int((clf_y == 1).sum())}  "
       f"negatives={int((clf_y == 0).sum())}  excluded={int((clf_y == -1).sum())}  groups={_gid}")
-print(f"OOF   AUC  pre vs quiet-normal (low-motion) = {_oof_auc:.3f}   pre vs all-normal = {_auc(clf_score_arr, _pre, _norm):.3f}")
-print(f"train AUC  pre vs quiet-normal (low-motion) = {_tr_auc:.3f}   (train-OOF gap = {_tr_auc - _oof_auc:+.3f}; large gap => overfit)")
+print(f"OOF   AUC  pre vs vigorous (top34%) = {_oof_vig:.3f}   pre vs quiet (bot34%) = {_oof_quiet:.3f}   pre vs all-normal = {_oof_all:.3f}")
+print(f"train AUC  pre vs vigorous (top34%) = {_tr_vig:.3f}   pre vs quiet (bot34%) = {_tr_quiet:.3f}   "
+      f"(train-OOF gap: vig={_tr_vig - _oof_vig:+.3f}, quiet={_tr_quiet - _oof_quiet:+.3f}; large => overfit)")
 print("coefficients (standardized): " + ", ".join(f"{k}={v:+.3f}" for k, v in zip(CLF_FEATS, _m_all.coef_[0])))
 print("=" * 80)
 

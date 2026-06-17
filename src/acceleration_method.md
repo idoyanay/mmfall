@@ -48,8 +48,9 @@ candidate   iff  Z[start_win] − estimated_Z ≥ centroidZ_thr
 ```
 
 If a weight token (`velocity_weight` or `accel_weight`) is present the anomaly threshold is divided by
-the **product** of the active weight factors, evaluated per frame `j` over the backward anomaly window;
-otherwise a binary `loss[j] ≥ anomaly_thr` check is used.
+the **product** of the active weight factors. The `velocity_weight` and `accel_weight` factors are each a
+**single value per candidate** (constant over the backward anomaly window); only the `clf_weight` factor
+varies per frame `j`. Otherwise a binary `loss[j] ≥ anomaly_thr` check is used.
 
 ### `accel_extrapolation` — second-order (constant-acceleration) term
 
@@ -62,7 +63,7 @@ Adds the `½·clip(Az)·t²` term to the predicted drop:
 - `Az` is clamped to ±free-fall to bound noise and keep the quadratic term from blowing up over the
   prediction horizon.
 - **Nested:** with `Az ≡ 0` the candidate is identical to `velocity_weight` alone (a clean ablation).
-- The same `½·clip(Az[j])·t²` term is added to the `velocity_weight` **ratio's** `est_j`, so the
+- The same `½·clip(Az[end_win])·t²` term is added to the `velocity_weight` **ratio's** `est`, so the
   weight's notion of "predicted drop" matches the candidate's (consistent first/second-order behavior).
 
 ### `accel_gate` — free-fall gate
@@ -89,7 +90,7 @@ drop-ratio weight and an acceleration-severity weight:
 az_min  = min( Az[j]  for j in [start_win .. end_win] )        # strongest downward Az over the detection pattern
 sev_az  = clip( −clip(az_min, −g_clamp, 0) / g_clamp , 0, 1 )  # free-fall → 1, any non-downward Az → 0
 weight  = (1 + weight_scale·ratio^weight_power) · (1 + az_scale·sev_az^az_power)
-eff_thr = anomaly_thr / weight                                 # per j, over the anomaly window
+eff_thr = anomaly_thr / weight                                 # one value per candidate; loss[j] checked at every j
 ```
 
 - `Az` enters as a **single value per detection** — `min Az` over the detection pattern

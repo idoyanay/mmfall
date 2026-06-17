@@ -52,13 +52,18 @@ The `velocity_weight` token does double duty: it extrapolates the candidate (`es
 
 ```
 Z_ref = centroidZ_history[start_win]
-est_j = centroidZ_history[j] + centroidVz_history[j] * prediction_gap * frame_duration
-        (+ 0.5 * clip(Az[j], ±g_clamp) * t**2   if accel_extrapolation is also present)
-ratio = max(0, (Z_ref - est_j) / Z_ref)
-weight = 1 + weight_scale * ratio^weight_power
-effective_threshold = anomaly_thr / weight
+est   = centroidZ_history[end_win] + centroidVz_history[end_win] * prediction_gap * frame_duration
+        (+ 0.5 * clip(Az[end_win], ±g_clamp) * t**2   if accel_extrapolation is also present)
+ratio = max(0, (Z_ref - est) / Z_ref)
+weight = 1 + weight_scale * ratio^weight_power               # ONE value per candidate
+effective_threshold = anomaly_thr / weight                   # applied to every frame j in the backward window
 ```
 
+- The weight is computed **once per candidate** from the candidate's own predicted drop (`est` at the
+  decision frame `end_win`, the same `estimated_Z` the candidate test uses) and is **constant over the
+  backward anomaly window** `[end_win - lower_bound, end_win]` -- it is *not* recomputed per frame `j`. (Up
+  to commit `2675861` the ratio was evaluated per `j` with `est_j` at frames *before* `Z_ref`'s frame, so it
+  collapsed to ≈1 at the anomaly spike and the velocity weight was effectively inert; this fixes that.)
 - `Z_ref` is per-window (not a global constant) -- it's the height before each potential fall began
 - `weight_scale` (default 1.0): controls maximum extra weight; `weight_scale=0` makes `velocity_weight` an *unweighted* velocity-extrapolated detector (weight ≡ 1, binary anomaly check)
 - `weight_power` (default 1.0): 1 = linear, 2 = quadratic relationship between drop ratio and weight

@@ -109,9 +109,9 @@ See [src/acceleration_method.md](src/acceleration_method.md) for the acceleratio
 
 ```
 Z_ref = centroidZ_history[start_win]            # standing height before the fall
-est_j = centroidZ[j] + centroidVz[j]·t          # (+ ½·clip(Az[j])·t²  if accel_extrapolation)
-ratio = max(0, (Z_ref - est_j) / Z_ref)
-weight = 1 + weight_scale · ratio^weight_power
+est   = centroidZ[end_win] + centroidVz[end_win]·t   # candidate's predicted height (+ ½·clip(Az[end_win])·t² if accel_extrapolation)
+ratio = max(0, (Z_ref - est) / Z_ref)
+weight = 1 + weight_scale · ratio^weight_power  # one value per candidate, constant over the backward anomaly window
 effective_threshold = anomaly_thr / weight
 ```
 
