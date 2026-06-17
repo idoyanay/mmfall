@@ -885,7 +885,7 @@ class compute_metric_early_predict:
         self.prediction_gap = prediction_gap
         self.lower_bound = lower_bound
 
-    def detect_falls(self, loss_history, centroidZ_history, threshold, centroidZ_thr=0.6, method='drop', centroidVz_history=None, centroidAz_history=None, frame_duration=0.1, weight_scale=1.0, weight_power=1.0, accel_thr=None, g_clamp=9.8, az_scale=0.0, az_power=1.0, clf_score_history=None, clf_scale=0.0, clf_power=1.0):
+    def detect_falls(self, loss_history, centroidZ_history, threshold, centroidZ_thr=0.6, method='drop', centroidVz_history=None, centroidAz_history=None, frame_duration=0.1, weight_scale=1.0, weight_power=1.0, accel_thr=2.0, g_clamp=9.8, scale_accel=0.0, clf_score_history=None, scale_clf=0.0, return_scores=False):
         assert len(loss_history) == len(centroidZ_history), "ERROR: The length of loss history is different than the length of centroidZ history!"
         toks = parse_method(method)
         use_vel = 'velocity_weight' in toks
@@ -924,6 +924,44 @@ class compute_metric_early_predict:
                 detected_falls_idx.append((int(end_win), int(start_win)))
             i += 1
 
+        if return_scores:
+            # Per-candidate SCORE = max over the backward window of (loss * effective weight).
+            # By construction detect_falls(threshold=T)[0] == [det for det,score in <this> if score >= T]
+            # (cross-checked in the LOFO cell). Mirrors the weighting below -- KEEP THE TWO IN SYNC.
+            wtd = use_vel or use_accel_wt or use_clf_wt
+            scored = []
+            for det, det_start_win in detected_falls_idx:
+                dws = max(0, det - (win_len - 1) - self.lower_bound)
+                dwe = det - (win_len - 1)
+                weight_az = 1.0
+                if wtd and use_accel_wt:
+                    az_min = min(centroidAz_history[det_start_win:det + 1])
+                    if not np.isfinite(az_min):
+                        az_min = 0.0
+                    sev_az = min(1.0, max(0.0, -min(max(az_min, -g_clamp), 0.0) / g_clamp))
+                    weight_az = 1 + scale_accel * sev_az
+                Z_ref = centroidZ_history[det_start_win]
+                best = float('-inf')
+                for j in range(dws, dwe + 1):
+                    weight = 1.0
+                    if wtd:
+                        if Z_ref > 0:
+                            if use_vel:
+                                est_j = centroidZ_history[j] + centroidVz_history[j] * t
+                                if use_accel_ex:
+                                    est_j += 0.5 * min(max(centroidAz_history[j], -g_clamp), g_clamp) * t ** 2
+                                ratio = max(0, (Z_ref - est_j) / Z_ref)
+                                weight *= 1 + weight_scale * (ratio ** weight_power)
+                            if use_accel_wt:
+                                weight *= weight_az
+                        if use_clf_wt:
+                            weight *= 1 + scale_clf * clf_score_history[j]
+                    wl = loss_history[j] * weight
+                    if wl > best:
+                        best = wl
+                scored.append((det, best))
+            return scored, len(detected_falls_idx)
+
         # Anomaly filtering. If any weight token is active the effective threshold is lowered by the
         # product of the active weight factors (velocity drop-ratio and/or accel severity); else a
         # plain binary anomaly check is used over the same backward window.
@@ -944,7 +982,7 @@ class compute_metric_early_predict:
                     if not np.isfinite(az_min):
                         az_min = 0.0
                     sev_az = min(1.0, max(0.0, -min(max(az_min, -g_clamp), 0.0) / g_clamp))
-                    weight_az = 1 + az_scale * (sev_az ** az_power)
+                    weight_az = 1 + scale_accel * sev_az
                 passed = False
                 for j in range(detection_window_start, detection_window_end + 1):
                     weight = 1.0
@@ -959,7 +997,7 @@ class compute_metric_early_predict:
                         if use_accel_wt:
                             weight *= weight_az
                     if use_clf_wt:
-                        weight *= 1 + clf_scale * (clf_score_history[j] ** clf_power)
+                        weight *= 1 + scale_clf * clf_score_history[j]
                     effective_threshold = threshold / weight
                     if loss_history[j] >= effective_threshold:
                         passed = True
@@ -1026,21 +1064,21 @@ class compute_metric_early_predict:
 
         return falls_tp, falls_fp, falls_fn
 
-    def cal_roc_anomaly(self, loss_history, centroidZ_history, gt_start_falls, gt_predict_frames=None, method='drop', centroidVz_history=None, centroidAz_history=None, frame_duration=0.1, centroidZ_thr=0.6, weight_scale=1.0, weight_power=1.0, accel_thr=None, g_clamp=9.8, az_scale=0.0, az_power=1.0):
+    def cal_roc_anomaly(self, loss_history, centroidZ_history, gt_start_falls, gt_predict_frames=None, method='drop', centroidVz_history=None, centroidAz_history=None, frame_duration=0.1, centroidZ_thr=0.6, weight_scale=1.0, weight_power=1.0, accel_thr=None, g_clamp=9.8, scale_accel=0.0):
         n_gt_falls = len(gt_start_falls)
         tpr, fpr = [], []
         for threshold in np.arange(0.0, 10.0, 0.1):
-            detected_falls_idx, _ = self.detect_falls(loss_history, centroidZ_history, threshold, centroidZ_thr, method=method, centroidVz_history=centroidVz_history, centroidAz_history=centroidAz_history, frame_duration=frame_duration, weight_scale=weight_scale, weight_power=weight_power, accel_thr=accel_thr, g_clamp=g_clamp, az_scale=az_scale, az_power=az_power)
+            detected_falls_idx, _ = self.detect_falls(loss_history, centroidZ_history, threshold, centroidZ_thr, method=method, centroidVz_history=centroidVz_history, centroidAz_history=centroidAz_history, frame_duration=frame_duration, weight_scale=weight_scale, weight_power=weight_power, accel_thr=accel_thr, g_clamp=g_clamp, scale_accel=scale_accel)
             falls_tp, falls_fp, falls_fn = self.find_tpfpfn(detected_falls_idx, gt_start_falls, gt_predict_frames)
             tpr.append(len(falls_tp) / n_gt_falls)
             fpr.append(len(falls_fp))
         return tpr, fpr
 
-    def cal_roc_centroid(self, loss_history, centroidZ_history, gt_start_falls, gt_predict_frames=None, method='drop', centroidVz_history=None, centroidAz_history=None, frame_duration=0.1, anomaly_thr=5, weight_scale=1.0, weight_power=1.0, accel_thr=None, g_clamp=9.8, az_scale=0.0, az_power=1.0):
+    def cal_roc_centroid(self, loss_history, centroidZ_history, gt_start_falls, gt_predict_frames=None, method='drop', centroidVz_history=None, centroidAz_history=None, frame_duration=0.1, anomaly_thr=5, weight_scale=1.0, weight_power=1.0, accel_thr=None, g_clamp=9.8, scale_accel=0.0):
         n_gt_falls = len(gt_start_falls)
         tpr, fpr = [], []
         for centroid_thr in np.arange(0.0, 1.5, 0.02):
-            detected_falls_idx, _ = self.detect_falls(loss_history, centroidZ_history, anomaly_thr, centroid_thr, method=method, centroidVz_history=centroidVz_history, centroidAz_history=centroidAz_history, frame_duration=frame_duration, weight_scale=weight_scale, weight_power=weight_power, accel_thr=accel_thr, g_clamp=g_clamp, az_scale=az_scale, az_power=az_power)
+            detected_falls_idx, _ = self.detect_falls(loss_history, centroidZ_history, anomaly_thr, centroid_thr, method=method, centroidVz_history=centroidVz_history, centroidAz_history=centroidAz_history, frame_duration=frame_duration, weight_scale=weight_scale, weight_power=weight_power, accel_thr=accel_thr, g_clamp=g_clamp, scale_accel=scale_accel)
 
             falls_tp, falls_fp, falls_fn = self.find_tpfpfn(detected_falls_idx, gt_start_falls, gt_predict_frames)
             tpr.append(len(falls_tp) / n_gt_falls)
@@ -2438,14 +2476,14 @@ GAPS = [2, 3, 4]
 win_len = 10
 
 # Config-search grids (modest, tunable)
-F_ANOMALY_GRID = np.arange(0.2, 2.01, 0.1)
+F_ANOMALY_GRID = [0.2, 0.3, 0.4, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 5.0]   # floor 0.2 (matches original baseline), fine low end where the optimum lives, coarse tail. (The 0.5 floor was a regression.)
 F_CZ_GRID = [0.4, 0.5, 0.6, 0.7, 0.8]
-F_SCALE_GRID = [1.0, 1.5, 3.5]
-F_POWER_GRID = [1.0, 2.0]
-F_ACCEL_GRID = [None, 2.0, 4.0, 6.0]
-# Fine grids: velocity_weight's (scale, power) and accel_weight's (az_scale, az_power).
-F_SCALE_GRID_FINE = [round(x, 1) for x in np.arange(0.0, 3.5, 0.2)]   # 0.0..3.4 (18 vals)
-F_POWER_GRID_FINE = [round(x, 1) for x in np.arange(1.0, 2.01, 0.1)]  # 1.0..2.0 (11 vals)
+F_SCALE_GRID = [0.0, 0.5, 1.0, 2.0, 3.5]
+F_POWER_GRID = [1.0, 1.5, 2.0]
+F_ACCEL_GRID = [None, 1.5, 1.8, 2.0]
+# Fine grids: velocity_weight's (scale, power) and accel_weight's scale_accel; clf_weight's scale_clf.
+F_SCALE_GRID_FINE = [0.0, 0.5, 1.0, 2.0, 3.5]   # coarsened; scale_accel/scale_clf use this grid too
+F_POWER_GRID_FINE = [1.0, 1.5, 2.0]   # coarsened
 
 
 def fbeta(tp, fp, fn, beta):
@@ -2458,6 +2496,19 @@ def fbeta(tp, fp, fn, beta):
         return 0.0
     b2 = beta * beta
     return (1 + b2) * P * R / (b2 * P + R)
+
+
+def lead_time_for_fall(dets, F, calc):
+    """Earliness of a detection for the fall whose hit-ground PATTERN index is F.
+    Window = [F - calc.lower_bound, F - calc.prediction_gap] -- the SAME causal pre-impact TP
+    window find_tpfpfn uses (read from `calc`, never hardcoded). Returns (in_window, lead):
+    lead = F - earliest in-window detection (patterns before impact; larger = earlier). Whether the
+    fall is actually a TP is decided by find_tpfpfn's greedy match; this only computes the lead."""
+    lo, hi = F - calc.lower_bound, F - calc.prediction_gap
+    din = [d for d in dets if lo <= d <= hi]
+    if not din:
+        return (False, float('nan'))
+    return (True, F - min(din))
 
 
 def run_config(loss_history, cfg, az_history=None):
@@ -2474,9 +2525,9 @@ def run_config(loss_history, cfg, az_history=None):
     if 'accel_gate' in toks:
         kwargs['accel_thr'] = cfg['accel_thr']
     if 'accel_weight' in toks:
-        kwargs.update(az_scale=cfg['az_scale'], az_power=cfg['az_power'])
+        kwargs.update(scale_accel=cfg['scale_accel'])
     if 'clf_weight' in toks:
-        kwargs.update(clf_score_history=clf_score_history, clf_scale=cfg['clf_scale'], clf_power=cfg['clf_power'])
+        kwargs.update(clf_score_history=clf_score_history, scale_clf=cfg['scale_clf'])
     dets, _ = calc.detect_falls(loss_history, centroidZ_history, cfg['anomaly_thr'], **kwargs)
     tp, fp, fn = calc.find_tpfpfn(dets, gt_start_falls, gt_predict_frames)
     return dets, tp, fp, fn
@@ -2485,7 +2536,7 @@ def run_config(loss_history, cfg, az_history=None):
 def _config_grid(method, vel_scale=None, vel_power=None):
     """Build the sweep grid for a token method. velocity_weight sweeps (scale, power) -- on the FINE
     grid unless an accel candidate term is present; accel_gate sweeps accel_thr (incl. None=off);
-    accel_weight sweeps (az_scale, az_power) on the fine grid with the velocity factor PINNED to
+    accel_weight sweeps scale_accel (clf_weight sweeps scale_clf) on the fine grid with the velocity factor PINNED to
     (vel_scale, vel_power)."""
     m = canonical_method(method)
     toks = parse_method(m)
@@ -2510,19 +2561,17 @@ def _config_grid(method, vel_scale=None, vel_power=None):
             for (s, p) in vel_pairs:
                 for at in (F_ACCEL_GRID if has_ag else [None]):
                     for azs in (F_SCALE_GRID_FINE if has_aw else [None]):
-                        for azp in (F_POWER_GRID_FINE if has_aw else [None]):
-                            for clfs in (F_SCALE_GRID_FINE if has_clf else [None]):
-                                for clfp in (F_POWER_GRID_FINE if has_clf else [None]):
-                                    cfg = dict(base)
-                                    if has_vw:
-                                        cfg['scale'], cfg['power'] = s, p
-                                    if has_ag:
-                                        cfg['accel_thr'] = at
-                                    if has_aw:
-                                        cfg['az_scale'], cfg['az_power'] = azs, azp
-                                    if has_clf:
-                                        cfg['clf_scale'], cfg['clf_power'] = clfs, clfp
-                                    grid.append(cfg)
+                        for clfs in (F_SCALE_GRID_FINE if has_clf else [None]):
+                            cfg = dict(base)
+                            if has_vw:
+                                cfg['scale'], cfg['power'] = s, p
+                            if has_ag:
+                                cfg['accel_thr'] = at
+                            if has_aw:
+                                cfg['scale_accel'] = azs
+                            if has_clf:
+                                cfg['scale_clf'] = clfs
+                            grid.append(cfg)
     return grid
 
 
@@ -2548,9 +2597,9 @@ def cfg_label(cfg):
     if 'accel_gate' in toks:
         s += f",at={cfg['accel_thr']}"
     if 'accel_weight' in toks:
-        s += f",azs={cfg['az_scale']},azp={cfg['az_power']}"
+        s += f",azs={cfg['scale_accel']}"
     if 'clf_weight' in toks:
-        s += f",clfs={cfg['clf_scale']},clfp={cfg['clf_power']}"
+        s += f",clfs={cfg['scale_clf']}"
     return s
 
 
@@ -2564,9 +2613,9 @@ def cfg_full_label(cfg):
     if 'accel_gate' in toks:
         parts += [f"accel_thr={cfg['accel_thr']}"]
     if 'accel_weight' in toks:
-        parts += [f"az_scale={cfg['az_scale']}", f"az_power={cfg['az_power']}"]
+        parts += [f"scale_accel={cfg['scale_accel']}"]
     if 'clf_weight' in toks:
-        parts += [f"clf_scale={cfg['clf_scale']}", f"clf_power={cfg['clf_power']}"]
+        parts += [f"scale_clf={cfg['scale_clf']}"]
     return ", ".join(parts)
 
 
@@ -2600,9 +2649,9 @@ def effective_anomaly_thr(cfg, end_win, az_history=None):
         if not np.isfinite(az_min):
             az_min = 0.0
         sev_az = min(1.0, max(0.0, -min(max(az_min, -9.8), 0.0) / 9.8))
-        weight *= 1 + cfg['az_scale'] * (sev_az ** cfg['az_power'])
+        weight *= 1 + cfg['scale_accel'] * sev_az
     if has_clf:
-        weight *= 1 + cfg['clf_scale'] * (clf_score_history[end_win] ** cfg['clf_power'])
+        weight *= 1 + cfg['scale_clf'] * clf_score_history[end_win]
     return base / weight
 
 
@@ -2761,7 +2810,7 @@ def ensure_selected(method, gap):
 
 # ---- Legend (printed once) ----
 print("=" * 78)
-print("LEGEND  config fields:  a=anomaly_thr  cz=centroidZ_thr  s/p=velocity_weight scale/power  at=accel_gate thr  azs/azp=accel_weight scale/power  clfs/clfp=clf_weight scale/power")
+print("LEGEND  config fields:  a=anomaly_thr  cz=centroidZ_thr  s/p=velocity_weight scale/power  at=accel_gate thr  azs=accel_weight scale  clfs=clf_weight scale")
 print("        metrics:        TP=falls caught   FP=false-alarm clusters   FN=falls missed")
 print("        F1/F2:          F-beta (precision=TP/(TP+FP), recall=TP/(TP+FN); F2 weights recall)")
 print("        comparison:     each method's top-1 config (by F1, then by F2) is compared head-to-head")
@@ -3198,7 +3247,7 @@ if p0_SHOW_PER_FALL and len(p0_F) > 0:
 # Cell 41
 # ===== SECTION: accel_weight_thr <-> velocity — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # accel_weight_thr = velocity detection + a weighted-anomaly threshold = PRODUCT of velocity's drop-ratio
-# weight and an acceleration-severity weight (1 + az_scale*sev_az**az_power), sev_az from min(Az) over the
+# weight and an acceleration-severity weight (1 + scale_accel*sev_az), sev_az from min(Az) over the
 # detection pattern. Velocity factor is fixed to velocity's per-F best; the accel factor is swept (handled
 # inside ensure_selected('velocity_weight+accel_weight', gap)).
 config_results_awt = {}
@@ -3316,20 +3365,20 @@ clf_score_history = clf_score_arr.tolist()   # <-- global consumed by the clf_we
 _pre  = np.array([i for f in _F for i in range(int(f) - CLF_LOWER_BOUND, int(f)) if 0 <= i < clf_N])
 _norm = np.where(clf_y == 0)[0]
 _bulk = np.abs(_cd[:, :, :, CLF_DOP]).mean(axis=(1, 2))
-_vig  = _norm[_bulk[_norm] >= np.percentile(_bulk[_norm], 66)]
+_quiet  = _norm[_bulk[_norm] <= np.percentile(_bulk[_norm], 34)]   # LOW-motion normals: pre-impact resembles quiescent (not vigorous) motion
 def _auc(scores, pos, neg):
     return roc_auc_score(np.r_[np.ones(len(pos)), np.zeros(len(neg))], np.r_[scores[pos], scores[neg]])
 _sc_all = StandardScaler().fit(clf_X[_labeled])
 _m_all  = _make_clf().fit(_sc_all.transform(clf_X[_labeled]), clf_y[_labeled])
 _insample = _m_all.predict_proba(_sc_all.transform(clf_X))[:, 1]
-_oof_auc, _tr_auc = _auc(clf_score_arr, _pre, _vig), _auc(_insample, _pre, _vig)
+_oof_auc, _tr_auc = _auc(clf_score_arr, _pre, _quiet), _auc(_insample, _pre, _quiet)
 print("=" * 80)
 print("clf_weight onset classifier  |  leakage-free OOF GroupKFold-by-event")
 print("=" * 80)
 print(f"N={clf_N}  falls={len(_F)}  positives={int((clf_y == 1).sum())}  "
       f"negatives={int((clf_y == 0).sum())}  excluded={int((clf_y == -1).sum())}  groups={_gid}")
-print(f"OOF   AUC  pre vs vigorous-normal = {_oof_auc:.3f}   pre vs all-normal = {_auc(clf_score_arr, _pre, _norm):.3f}")
-print(f"train AUC  pre vs vigorous-normal = {_tr_auc:.3f}   (train-OOF gap = {_tr_auc - _oof_auc:+.3f}; large gap => overfit)")
+print(f"OOF   AUC  pre vs quiet-normal (low-motion) = {_oof_auc:.3f}   pre vs all-normal = {_auc(clf_score_arr, _pre, _norm):.3f}")
+print(f"train AUC  pre vs quiet-normal (low-motion) = {_tr_auc:.3f}   (train-OOF gap = {_tr_auc - _oof_auc:+.3f}; large gap => overfit)")
 print("coefficients (standardized): " + ", ".join(f"{k}={v:+.3f}" for k, v in zip(CLF_FEATS, _m_all.coef_[0])))
 print("=" * 80)
 
@@ -3338,7 +3387,7 @@ print("=" * 80)
 # Cell 43
 # ===== SECTION: clf_weight <-> velocity_weight (eval + lead-time) — prereqs: SETUP + Toolkit (31a) + clf_weight classifier cell =====
 # velocity_weight+clf_weight = velocity detection + effective-anomaly threshold = PRODUCT of velocity's
-# drop-ratio weight and a clf onset-probability weight (1 + clf_scale*clf_score**clf_power). Velocity
+# drop-ratio weight and a clf onset-probability weight (1 + scale_clf*clf_score). Velocity
 # factor pinned to velocity's per-F best; the clf factor is swept (inside ensure_selected). Reports the
 # per-TP lead-time and an event-level bootstrap TPR CI (the earliness evidence).
 assert 'clf_score_history' in globals(), "run the clf_weight classifier cell first (it defines clf_score_history)"
@@ -3351,10 +3400,9 @@ def _lead_tpr_ci(cfg, gap, n_boot=2000, seed=0):
     caught = np.array([1.0 if k in tp_set else 0.0 for k in range(len(Fs))])
     leads = []
     for k in tp_set:
-        F = Fs[k]; lo, hi = F - 5, F - gap            # the causal pre-impact TP window
-        din = [d for d in dets if lo <= d <= hi]
-        if din:
-            leads.append(F - min(din))                # earliest in-window detection = max lead
+        ok, lead = lead_time_for_fall(dets, Fs[k], calc)   # window read from calc (lower_bound, prediction_gap)
+        if ok:
+            leads.append(lead)
     leads = np.array(leads, dtype=float)
     rng = np.random.default_rng(seed)
     boot = np.array([caught[rng.integers(0, len(caught), len(caught))].mean() for _ in range(n_boot)])
@@ -3385,3 +3433,315 @@ for gap in GAPS:
     config_results_clf[gap] = compare_pair('clf_weight', clfm, None, 'velocity_weight', velo, None)
     report_tpfn(config_results_clf[gap], 'clf_weight', None, 'purple', 'velocity_weight', None, 'green')
     report_fp(config_results_clf[gap], 'clf_weight', None, 'purple', 'velocity_weight', None, 'green')
+
+# ----------------------------------------------------------------------------
+
+# Cell 44
+# ===== SECTION: LOFO selector (honest within-DS2 config selection) — prereqs: SETUP + comparison-toolkit + clf_weight classifier cell =====
+# Leave-One-Fall-Out over DS2's GT falls under an absolute <=3 FP-cluster budget (out-of-fold). Per fold
+# the FULL selection (coarse knob sweep + per-fold FP-budget threshold calibration + tiebreaks) runs on
+# the OTHER falls only; the chosen config is then scored on the held-out fall. OOF-TPR is the honest
+# headline (NEVER the shipped config's all-50 TPR). anomaly_thr is calibrated per fold on the
+# np.arange(0,10,0.1) grid (NOT swept; NOT clamped to the legacy 0.2..2.0 grid). Velocity is swept
+# jointly (never pinned). Reuses detect_falls(return_scores=True), find_tpfpfn, lead_time_for_fall.
+import collections
+
+LOFO_GAP    = 2                          # prediction_gap to ship at (milestone-3)
+LOFO_BUDGET = 3                          # <=3 false-positive clusters total over DS2 (out-of-fold)
+_THR_GRID   = np.arange(0.0, 10.0, 0.1)  # SAME grid as cal_roc_anomaly; calibrated thr snaps here
+_GPF        = set(int(x) for x in gt_predict_frames)   # on-ground FP-immunity mask (fast membership)
+
+def lofo_knob_grid(method):
+    """Coarse knob grid; anomaly_thr is calibrated per fold (NOT here); velocity swept jointly (not
+    pinned). scale*=0 included so LOFO can turn a channel off. Deduped on the canonical knob tuple."""
+    toks = parse_method(method); m = canonical_method(method)
+    has_vw = 'velocity_weight' in toks; has_aw = 'accel_weight' in toks
+    has_clf = 'clf_weight' in toks;     has_gate = 'accel_gate' in toks
+    seen, grid = set(), []
+    for cz in F_CZ_GRID:
+        for s in (F_SCALE_GRID_FINE if has_vw else [None]):
+            for p in (F_POWER_GRID_FINE if has_vw else [None]):
+                for at in (F_ACCEL_GRID if has_gate else [None]):
+                    for sa in (F_SCALE_GRID_FINE if has_aw else [None]):
+                        for sc in (F_SCALE_GRID_FINE if has_clf else [None]):
+                            cfg = {'method': m, 'centroidZ_thr': float(cz)}
+                            if has_vw:  cfg['scale'], cfg['power'] = float(s), float(p)
+                            if has_gate: cfg['accel_thr'] = at
+                            if has_aw:  cfg['scale_accel'] = float(sa)
+                            if has_clf: cfg['scale_clf'] = float(sc)
+                            key = tuple(sorted((k, repr(v)) for k, v in cfg.items()))
+                            if key not in seen:
+                                seen.add(key); grid.append(cfg)
+    return grid
+
+def _lofo_kwargs(cfg):
+    """detect_falls kwargs for a knob cfg (all histories passed; detect_falls uses only those its tokens need)."""
+    return dict(method=cfg['method'], centroidZ_thr=cfg['centroidZ_thr'],
+                centroidVz_history=centroidVz_history, centroidAz_history=centroidAz_history,
+                weight_scale=cfg.get('scale', 1.0), weight_power=cfg.get('power', 1.0),
+                accel_thr=cfg.get('accel_thr', None), scale_accel=cfg.get('scale_accel', 0.0),
+                clf_score_history=clf_score_history, scale_clf=cfg.get('scale_clf', 0.0))
+
+def lofo_scores(cfg, calc):
+    """Per-candidate (det, score) list -- fold/threshold-independent (return_scores)."""
+    scored, _ = calc.detect_falls(HVRAE_loss_history, centroidZ_history, 0.0, return_scores=True, **_lofo_kwargs(cfg))
+    return scored
+
+def _fp_at(scored, T, gts, calc):
+    dets = [d for d, s in scored if s >= T]
+    return len(calc.find_tpfpfn(dets, gts, _GPF)[1])
+
+def lofo_calibrate(scored, in_fold_gts, calc, budget=LOFO_BUDGET):
+    """Smallest thr on _THR_GRID whose FP-cluster count stays <= budget for ALL higher thr (left edge of
+    the top <=budget plateau; FP is non-monotone -> scan high->low, stop at first violation)."""
+    best = None
+    for T in _THR_GRID[::-1]:
+        if _fp_at(scored, float(T), in_fold_gts, calc) <= budget:
+            best = float(T)
+        else:
+            break
+    return (best, False) if best is not None else (float(_THR_GRID[-1]), True)
+
+def _tpr_lead(scored, T, gts, calc):
+    """(tpr, mean_lead, tp_set) over `gts` at threshold T (full greedy matching; lead over caught only)."""
+    dets = [d for d, s in scored if s >= T]
+    tp, _, _ = calc.find_tpfpfn(dets, gts, _GPF); tp = set(tp)
+    leads = [lead for k in tp for ok, lead in [lead_time_for_fall(dets, int(gts[k]), calc)] if ok]
+    return (len(tp) / len(gts) if gts else 0.0), (float(np.mean(leads)) if leads else 0.0), tp
+
+def lofo_select(scored_by_knob, in_fold_gts, calc, budget=LOFO_BUDGET):
+    """In-fold-best (cfg_with_thr, scored): max by (TPR, mean_lead, thr[FP headroom], -total_scale)."""
+    best_key, best = None, None
+    for cfg, scored in scored_by_knob:
+        T, infeasible = lofo_calibrate(scored, in_fold_gts, calc, budget)
+        if infeasible:
+            continue
+        tpr, lead, _ = _tpr_lead(scored, T, in_fold_gts, calc)
+        tot = cfg.get('scale', 0.0) + cfg.get('scale_accel', 0.0) + cfg.get('scale_clf', 0.0)
+        key = (tpr, lead, T, -tot)
+        if best_key is None or key > best_key:
+            best_key, best = key, (dict(cfg, anomaly_thr=round(T, 1)), scored)
+    return best
+
+def _wilson(k, n, z=1.96):
+    if n == 0: return (0.0, 0.0)
+    p = k / n; d = 1 + z * z / n
+    c = (p + z * z / (2 * n)) / d
+    h = z * np.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
+    return (max(0.0, c - h), min(1.0, c + h))
+
+def run_lofo(method, gap=LOFO_GAP, budget=LOFO_BUDGET, fold_gts=None, verbose=True):
+    """Leave-One-Fall-Out over `fold_gts` (default all 50). Select on the other falls, score the held-out
+    one. Returns {method, gap, budget, oof_tpr, ncaught, n, wilson, fold_winners, leads}. Per-knob scores
+    are precomputed once. The shipped config is decided downstream (mode/median arbitration cell)."""
+    calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+    allg = sorted(int(f) for f in gt_start_falls)
+    fg = sorted(int(f) for f in (fold_gts if fold_gts is not None else allg))
+    knobs = lofo_knob_grid(method)
+    scored_by_knob = [(cfg, lofo_scores(cfg, calc)) for cfg in knobs]
+    if verbose:
+        print(f"[run_lofo] {canonical_method(method)}: {len(knobs)} knob-combos x {len(fg)} folds (gap={gap}, budget<={budget})")
+    fold_winners, caught, leads = [], [], []
+    for i, Fk in enumerate(fg):
+        in_fold = [g for g in fg if g != Fk]
+        sel = lofo_select(scored_by_knob, in_fold, calc, budget)
+        if sel is None:                     # no feasible config this fold (degenerate)
+            fold_winners.append(None); caught.append(0); continue
+        cfg_k, scored_k = sel
+        dets = [d for d, s in scored_k if s >= cfg_k['anomaly_thr']]
+        tp, _, _ = calc.find_tpfpfn(dets, allg, _GPF)        # FULL-GT membership (greedy, no length-1 trap)
+        is_caught = allg.index(Fk) in set(tp)
+        caught.append(1 if is_caught else 0); fold_winners.append(cfg_k)
+        if is_caught:
+            ok, lead = lead_time_for_fall(dets, Fk, calc)
+            if ok: leads.append(lead)
+        if verbose and (i + 1) % 10 == 0:
+            print(f"  fold {i + 1}/{len(fg)} done")
+    n = len(fg); ncaught = sum(caught)
+    return dict(method=canonical_method(method), gap=gap, budget=budget,
+                oof_tpr=ncaught / n, ncaught=ncaught, n=n, wilson=_wilson(ncaught, n),
+                fold_winners=fold_winners, leads=leads)
+
+# --- self cross-check: return_scores filtering must EXACTLY equal detect_falls(threshold=T) on REAL data ---
+_chk = compute_metric_early_predict(prediction_gap=LOFO_GAP, lower_bound=5)
+_grid_chk = lofo_knob_grid('velocity_weight+accel_weight+clf_weight')
+for _cfg in _grid_chk[::max(1, len(_grid_chk) // 5)]:
+    _sc = lofo_scores(_cfg, _chk)
+    for _T in (0.5, 1.0, 2.0, 5.0):
+        _norm, _ = _chk.detect_falls(HVRAE_loss_history, centroidZ_history, _T, **_lofo_kwargs(_cfg))
+        assert set(_norm) == set(d for d, s in _sc if s >= _T), "return_scores divergence on real data!"
+print("LOFO toolkit ready (return_scores cross-check passed on real data). "
+      "Run run_lofo(method) from the arbitration cell.")
+
+
+# ----------------------------------------------------------------------------
+
+# Cell 45
+# ===== SECTION: LOFO arbitration + config-cluster diagnostic — prereqs: LOFO selector cell =====
+# Hold out a TEST subset of falls; run LOFO selection on the DEV remainder -> per-fold winners; form TWO
+# ship candidates (whole-config MODE and per-knob MEDIAN->nearest-real) and ARBITRATE them on the held-out
+# TEST falls. Headline = DEV OOF-TPR + Wilson CI; the all-50 in-sample TPR is NEVER cited as the result.
+# Also prints the stability (vote-count) diagnostic over the DEV fold winners. NOTE: this runs run_lofo for
+# every method (the triple-token sweep is the heavy one) -- expect several minutes; comment methods out to trim.
+import collections
+
+LOFO_TEST_N  = 10        # falls held out to arbitrate MODE vs MEDIAN (DEV = 50 - TEST_N)
+LOFO_SEED    = 0
+LOFO_METHODS = ['velocity_weight', 'velocity_weight+accel_weight',
+                'velocity_weight+clf_weight', 'velocity_weight+accel_weight+clf_weight']
+_KNOB_GRIDS = {'centroidZ_thr': F_CZ_GRID, 'scale': F_SCALE_GRID_FINE, 'power': F_POWER_GRID_FINE,
+               'scale_accel': F_SCALE_GRID_FINE, 'scale_clf': F_SCALE_GRID_FINE}
+
+def snap_to_grid(v, grid):
+    g = [x for x in grid if x is not None]
+    return min(g, key=lambda x: abs(x - v)) if g else v
+
+def _knob_only(cfg):
+    return {k: v for k, v in cfg.items() if k != 'anomaly_thr'}
+
+def _canon_knob(cfg):
+    out = {}
+    for k, v in _knob_only(cfg).items():
+        out[k] = snap_to_grid(v, _KNOB_GRIDS[k]) if k in _KNOB_GRIDS else v
+    return tuple(sorted((k, repr(v)) for k, v in out.items()))
+
+def split_dev_test(gts, test_n=LOFO_TEST_N, seed=LOFO_SEED):
+    g = sorted(int(f) for f in gts)
+    idx = np.random.default_rng(seed).permutation(len(g))
+    return sorted(g[i] for i in idx[test_n:]), sorted(g[i] for i in idx[:test_n])   # (dev, test)
+
+def aggregate_mode(fold_winners):
+    fw = [w for w in fold_winners if w is not None]
+    cnt = collections.Counter(_canon_knob(w) for w in fw)
+    top_key, _ = cnt.most_common(1)[0]
+    return next(_knob_only(w) for w in fw if _canon_knob(w) == top_key), cnt
+
+def aggregate_median_nearest(fold_winners):
+    fw = [_knob_only(w) for w in fold_winners if w is not None]
+    fields = [k for k in fw[0] if k in _KNOB_GRIDS]
+    med = {k: snap_to_grid(float(np.median([w[k] for w in fw])), _KNOB_GRIDS[k]) for k in fields}
+    def gidx(k, v): g = _KNOB_GRIDS[k]; return g.index(snap_to_grid(v, g))
+    best = min(fw, key=lambda w: sum((gidx(k, w[k]) - gidx(k, med[k])) ** 2 for k in fields))
+    return best, med
+
+def _eval_on(scored, thr, frames, allg, calc):
+    dets = [d for d, s in scored if s >= thr]
+    tp, fp, _ = calc.find_tpfpfn(dets, allg, _GPF); tp = set(tp)
+    nc, leads = 0, []
+    for Fk in frames:
+        if allg.index(int(Fk)) in tp:
+            nc += 1
+            ok, lead = lead_time_for_fall(dets, int(Fk), calc)
+            if ok: leads.append(lead)
+    return nc, leads, len(fp)
+
+def lofo_ship(method, gap=LOFO_GAP, budget=LOFO_BUDGET, test_n=LOFO_TEST_N, seed=LOFO_SEED, verbose=True):
+    calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+    allg = sorted(int(f) for f in gt_start_falls)
+    dev, test = split_dev_test(gt_start_falls, test_n, seed)
+    dev_res = run_lofo(method, gap=gap, budget=budget, fold_gts=dev, verbose=verbose)
+    cand_mode, votes = aggregate_mode(dev_res['fold_winners'])
+    cand_med, med = aggregate_median_nearest(dev_res['fold_winners'])
+    out = {}
+    for name, knob in [('mode', cand_mode), ('median', cand_med)]:
+        sc = lofo_scores(knob, calc)
+        thr, infeas = lofo_calibrate(sc, allg, calc, budget)   # recalibrate on all 50 (operating point only)
+        nc, leads, fp = _eval_on(sc, thr, test, allg, calc)
+        out[name] = dict(knob=dict(knob, anomaly_thr=round(thr, 1)), test_tpr=nc / len(test),
+                         test_caught=nc, test_n=len(test),
+                         test_lead=(float(np.mean(leads)) if leads else float('nan')),
+                         total_fp=fp, infeasible=infeas)
+    def shipkey(o):
+        lead = o['test_lead'] if o['test_lead'] == o['test_lead'] else 0.0
+        return (o['test_tpr'], lead, -o['total_fp'],
+                -(o['knob'].get('scale', 0) + o['knob'].get('scale_accel', 0) + o['knob'].get('scale_clf', 0)))
+    shipped = max(out, key=lambda k: shipkey(out[k]))
+    return dict(method=canonical_method(method), dev_res=dev_res, votes=votes, median_vec=med,
+                candidates=out, shipped=shipped, dev=dev, test=test)
+
+def print_cluster_diagnostic(ship):
+    print(f"  --- config-cluster (stability) diagnostic over {len(ship['dev'])} DEV fold winners ---")
+    ship_key = _canon_knob(ship['candidates'][ship['shipped']]['knob'])
+    mode_key = _canon_knob(ship['candidates']['mode']['knob'])
+    for key, n in ship['votes'].most_common():
+        lbl = ", ".join(f"{k}={v}" for k, v in sorted(dict(key).items()))
+        tag = "  <- SHIPPED" if key == ship_key else ("  <- mode" if key == mode_key else "")
+        print(f"    #cfg[{lbl}] = {n}{tag}")
+
+def report_ship(ship):
+    d = ship['dev_res']
+    print(f"\n################  LOFO  [{ship['method']}]  gap={d['gap']}  budget<={d['budget']}  ################")
+    print(f"  DEV OOF-TPR (HEADLINE) = {d['oof_tpr']:.3f}  ({d['ncaught']}/{d['n']})  "
+          f"Wilson95% [{d['wilson'][0]:.3f},{d['wilson'][1]:.3f}]   "
+          f"lead(patterns) n={len(d['leads'])} counts={dict(collections.Counter(d['leads']))}")
+    for name in ('mode', 'median'):
+        o = ship['candidates'][name]
+        star = " *SHIP*" if name == ship['shipped'] else "       "
+        print(f"  [{name:6s}]{star} TEST-TPR={o['test_tpr']:.3f} ({o['test_caught']}/{o['test_n']})  "
+              f"FP={o['total_fp']}  lead~{o['test_lead']:.2f}  cfg={o['knob']}")
+    print("  (TEST-TPR arbitrates MODE vs MEDIAN; DEV OOF-TPR is the honest generalization headline; "
+          "the all-50 in-sample TPR is intentionally NOT reported.)")
+    print_cluster_diagnostic(ship)
+
+LOFO_SHIP = {}
+for _m in LOFO_METHODS:
+    LOFO_SHIP[_m] = lofo_ship(_m, verbose=True)
+    report_ship(LOFO_SHIP[_m])
+
+
+# ----------------------------------------------------------------------------
+
+# Cell 46
+# ===== SECTION: LOFO head-to-head comparison — prereqs: LOFO arbitration cell =====
+# Each method's LOFO-SHIPPED config (gap=2) evaluated over all 50 DS2 falls, compared head-to-head vs the
+# velocity_weight baseline (which falls each catches; FP; disagreement sets) -- the LOFO analogue of the
+# F1/F2 comparison cells. NOTE: per-method TP/FP/FN HERE are IN-SAMPLE over all 50 (diagnostic only); the
+# honest generalization number is the DEV OOF-TPR printed by the arbitration cell.
+calc = compute_metric_early_predict(prediction_gap=LOFO_GAP, lower_bound=5)   # global, used by run_config
+prediction_gap = LOFO_GAP
+
+def lofo_shipped_cfg(method):
+    s = LOFO_SHIP[method]
+    return s['candidates'][s['shipped']]['knob']
+
+def _as_top(cfg):
+    """Wrap a single shipped cfg into compare_pair's {'F1':[cfg],'F2':[cfg]} structure (F1==F2 here)."""
+    return {'F1': [cfg], 'F2': [cfg]}
+
+_allg = sorted(int(f) for f in gt_start_falls)
+print("=" * 90)
+print(f"LOFO SHIPPED configs -- head-to-head (gap={LOFO_GAP}). Per-method TP/FP/FN are IN-SAMPLE over all 50 (diagnostic);")
+print("the honest number is the DEV OOF-TPR from the arbitration cell.")
+print("=" * 90)
+_lofo_summary = {}
+for m in LOFO_METHODS:
+    cfg = lofo_shipped_cfg(m)
+    dets, tp, fp, fn = run_config(HVRAE_loss_history, cfg)
+    caught = set(int(_allg[t]) for t in tp)
+    _lofo_summary[m] = dict(cfg=cfg, caught=caught, tp=len(tp), fp=len(fp), fn=len(fn))
+    print(f"\n[{m}]  TP={len(tp):2d}  FP={len(fp):2d}  FN={len(fn):2d}   "
+          f"(DEV OOF-TPR={LOFO_SHIP[m]['dev_res']['oof_tpr']:.3f}, ship={LOFO_SHIP[m]['shipped']})\n   cfg={cfg}")
+
+_BASE = 'velocity_weight'
+print("\n" + "-" * 90)
+print(f"Disagreements vs baseline [{_BASE}] (falls caught by exactly one):")
+for m in LOFO_METHODS:
+    if m == _BASE:
+        continue
+    base_only = sorted(_lofo_summary[_BASE]['caught'] - _lofo_summary[m]['caught'])
+    meth_only = sorted(_lofo_summary[m]['caught'] - _lofo_summary[_BASE]['caught'])
+    print(f"  {_BASE}  vs  {m}:")
+    print(f"      base-only (base catches, other misses): {base_only}")
+    print(f"      {m}-only (other catches, base misses):   {meth_only}")
+
+# Visual head-to-head (baseline vs the full triple) reusing the existing report_tpfn / report_fp plots.
+# Guarded so a plotting-backend issue can't break the text comparison above.
+try:
+    _other = 'velocity_weight+accel_weight+clf_weight'
+    if _other in LOFO_SHIP:
+        _res = compare_pair(_BASE, _as_top(lofo_shipped_cfg(_BASE)), None,
+                            _other, _as_top(lofo_shipped_cfg(_other)), None)
+        report_tpfn(_res, _BASE, None, 'green', _other, None, 'purple')
+        report_fp(_res, _BASE, None, 'green', _other, None, 'purple')
+except Exception as _e:
+    print(f"\n[plot skipped: {type(_e).__name__}: {_e}]  (text comparison above is unaffected)")
