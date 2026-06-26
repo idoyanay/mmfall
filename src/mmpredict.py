@@ -3247,22 +3247,35 @@ for _cfg in _grid_chk[::max(1, len(_grid_chk) // 5)]:
         _norm, _ = _chk.detect_falls(HVRAE_loss_history, centroidZ_history, _T, **_lofo_kwargs(_cfg))
         assert set(_norm) == set(d for d, s in _sc if s >= _T), "return_scores divergence on real data!"
 print("LOFO toolkit ready (return_scores cross-check passed on real data). "
-      "Run run_lofo(method) from the arbitration cell.")
+      "Run run_lofo(method) / lofo_cached(method) from the shipping & comparison cells.")
+
+
+# --- shared all-50 OOF cache: used by BOTH the shipping cell and the §26-28 comparison cells so the heavy
+# LOFO computes ONCE per method. Defined here (before both); do NOT re-init LOFO_CACHE downstream. ---
+LOFO_CACHE = {}   # (canonical_method, gap, budget) -> run_lofo result (carries per_fall)
+
+def lofo_cached(method, gap=LOFO_GAP, budget=LOFO_BUDGET, verbose=True):
+    """run_lofo over ALL 50 falls once per (method, gap, budget); cache by canonical method."""
+    key = (canonical_method(method), gap, budget)
+    if key not in LOFO_CACHE:
+        res = run_lofo(method, gap=gap, budget=budget, fold_gts=None, verbose=verbose)
+        assert 'per_fall' in res, "run_lofo must return per_fall (per-fall OOF records)"
+        LOFO_CACHE[key] = res
+    return LOFO_CACHE[key]
 
 
 # ----------------------------------------------------------------------------
 
 # Cell 35
-# ===== SECTION: LOFO arbitration + config-cluster diagnostic — prereqs: LOFO selector cell =====
-# Hold out a TEST subset of falls; run LOFO selection on the DEV remainder -> per-fold winners; form TWO
-# ship candidates (whole-config MODE and per-knob MEDIAN->nearest-real) and ARBITRATE them on the held-out
-# TEST falls. Headline = DEV OOF-TPR + Wilson CI; the all-50 in-sample TPR is NEVER cited as the result.
-# Also prints the stability (vote-count) diagnostic over the DEV fold winners. NOTE: this runs run_lofo for
-# every method (the triple-token sweep is the heavy one) -- expect several minutes; comment methods out to trim.
+# ===== SECTION: LOFO shipping (all-50 OOF; ship the MODE config) — prereqs: LOFO selector cell =====
+# NO DEV/TEST split: run leave-one-fall-out over ALL 50 falls (each scored by a config chosen on the other
+# 49 -- leakage-free), then SHIP the MODE of the per-fold winning configs, with its anomaly threshold
+# re-calibrated to budget B on all 50. The reported HEADLINE is the all-50 OOF-TPR + Wilson CI (NOT the
+# shipped config's in-sample TPR -- "shipping a config != reporting performance", evaluation_protocol.md §3).
+# Prints every fold's winning config (eyeball selection stability) + the vote-count cluster diagnostic.
+# Shares LOFO_CACHE with §27, so the heavy LOFO runs once per method.
 import collections
 
-LOFO_TEST_N  = 10        # falls held out to arbitrate MODE vs MEDIAN (DEV = 50 - TEST_N)
-LOFO_SEED    = 0
 LOFO_METHODS = ['velocity_weight', 'velocity_weight+accel_weight',
                 'velocity_weight+clf_weight', 'velocity_weight+accel_weight+clf_weight']
 _KNOB_GRIDS = {'centroidZ_thr': F_CZ_GRID, 'scale': F_SCALE_GRID_FINE, 'power': F_POWER_GRID_FINE,
@@ -3281,89 +3294,64 @@ def _canon_knob(cfg):
         out[k] = snap_to_grid(v, _KNOB_GRIDS[k]) if k in _KNOB_GRIDS else v
     return tuple(sorted((k, repr(v)) for k, v in out.items()))
 
-def split_dev_test(gts, test_n=LOFO_TEST_N, seed=LOFO_SEED):
-    g = sorted(int(f) for f in gts)
-    idx = np.random.default_rng(seed).permutation(len(g))
-    return sorted(g[i] for i in idx[test_n:]), sorted(g[i] for i in idx[:test_n])   # (dev, test)
-
 def aggregate_mode(fold_winners):
+    """Modal knob config across the per-fold winners (most_common; ties broken by first occurrence)."""
     fw = [w for w in fold_winners if w is not None]
     cnt = collections.Counter(_canon_knob(w) for w in fw)
     top_key, _ = cnt.most_common(1)[0]
     return next(_knob_only(w) for w in fw if _canon_knob(w) == top_key), cnt
 
-def aggregate_median_nearest(fold_winners):
-    fw = [_knob_only(w) for w in fold_winners if w is not None]
-    fields = [k for k in fw[0] if k in _KNOB_GRIDS]
-    med = {k: snap_to_grid(float(np.median([w[k] for w in fw])), _KNOB_GRIDS[k]) for k in fields}
-    def gidx(k, v): g = _KNOB_GRIDS[k]; return g.index(snap_to_grid(v, g))
-    best = min(fw, key=lambda w: sum((gidx(k, w[k]) - gidx(k, med[k])) ** 2 for k in fields))
-    return best, med
-
-def _eval_on(scored, thr, frames, allg, calc):
-    dets = [d for d, s in scored if s >= thr]
-    tp, fp, _ = calc.find_tpfpfn(dets, allg, _GPF); tp = set(tp)
-    nc, leads = 0, []
-    for Fk in frames:
-        if allg.index(int(Fk)) in tp:
-            nc += 1
-            ok, lead = lead_time_for_fall(dets, int(Fk), calc)
-            if ok: leads.append(lead)
-    return nc, leads, len(fp)
-
-def lofo_ship(method, gap=LOFO_GAP, budget=LOFO_BUDGET, test_n=LOFO_TEST_N, seed=LOFO_SEED, verbose=True):
+def lofo_ship(method, gap=LOFO_GAP, budget=LOFO_BUDGET, verbose=True):
+    """All-50 OOF (cached); ship the MODE knob config with its threshold re-calibrated to budget B on all 50."""
     calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
     allg = sorted(int(f) for f in gt_start_falls)
-    dev, test = split_dev_test(gt_start_falls, test_n, seed)
-    dev_res = run_lofo(method, gap=gap, budget=budget, fold_gts=dev, verbose=verbose)
-    cand_mode, votes = aggregate_mode(dev_res['fold_winners'])
-    cand_med, med = aggregate_median_nearest(dev_res['fold_winners'])
-    out = {}
-    for name, knob in [('mode', cand_mode), ('median', cand_med)]:
-        sc = lofo_scores(knob, calc)
-        thr, infeas = lofo_calibrate(sc, allg, calc, budget)   # recalibrate on all 50 (operating point only)
-        nc, leads, fp = _eval_on(sc, thr, test, allg, calc)
-        out[name] = dict(knob=dict(knob, anomaly_thr=round(thr, 1)), test_tpr=nc / len(test),
-                         test_caught=nc, test_n=len(test),
-                         test_lead=(float(np.mean(leads)) if leads else float('nan')),
-                         total_fp=fp, infeasible=infeas)
-    def shipkey(o):
-        lead = o['test_lead'] if o['test_lead'] == o['test_lead'] else 0.0
-        return (o['test_tpr'], lead, -o['total_fp'],
-                -(o['knob'].get('scale', 0) + o['knob'].get('scale_accel', 0) + o['knob'].get('scale_clf', 0)))
-    shipped = max(out, key=lambda k: shipkey(out[k]))
-    return dict(method=canonical_method(method), dev_res=dev_res, votes=votes, median_vec=med,
-                candidates=out, shipped=shipped, dev=dev, test=test)
+    res = lofo_cached(method, gap=gap, budget=budget, verbose=verbose)        # all 50; shared cache with §27
+    mode_knob, votes = aggregate_mode(res['fold_winners'])
+    thr, infeasible = lofo_calibrate(lofo_scores(mode_knob, calc), allg, calc, budget)
+    ship_cfg = dict(mode_knob, anomaly_thr=round(thr, 1))
+    return dict(method=canonical_method(method), res=res, ship_cfg=ship_cfg,
+                votes=votes, infeasible=infeasible)
+
+def print_fold_winners(ship):
+    """One line per hold-out fold: held-out fall F, caught (OOF), lead, and the winning knob config
+    (selected on the OTHER 49). fold_winners[i] <-> i-th sorted held-out fall (aligned in run_lofo)."""
+    res = ship['res']; pf = res['per_fall']; fw = res['fold_winners']
+    print(f"  --- per-fold OOF winning configs ({len(pf)} folds; each chosen on the other {len(pf) - 1}) ---")
+    for F, cfg in zip(sorted(pf), fw):
+        rec = pf[F]
+        c = 'Y' if rec['caught'] else '.'
+        lead = f"{rec['lead']:.0f}" if (rec['caught'] and np.isfinite(rec['lead'])) else '-'
+        if cfg is None:
+            print(f"    F={F:5d}  caught={c}  lead={lead:>3s}  cfg=<none feasible>")
+        else:
+            knob = ", ".join(f"{k}={v}" for k, v in sorted(_knob_only(cfg).items()))
+            print(f"    F={F:5d}  caught={c}  lead={lead:>3s}  thr={cfg.get('anomaly_thr')}  [{knob}]")
 
 def print_cluster_diagnostic(ship):
-    print(f"  --- config-cluster (stability) diagnostic over {len(ship['dev'])} DEV fold winners ---")
-    ship_key = _canon_knob(ship['candidates'][ship['shipped']]['knob'])
-    mode_key = _canon_knob(ship['candidates']['mode']['knob'])
+    print(f"  --- config-cluster (stability) diagnostic over {ship['res']['n']} fold winners ---")
+    ship_key = _canon_knob(ship['ship_cfg'])
     for key, n in ship['votes'].most_common():
         lbl = ", ".join(f"{k}={v}" for k, v in sorted(dict(key).items()))
-        tag = "  <- SHIPPED" if key == ship_key else ("  <- mode" if key == mode_key else "")
+        tag = "  <- SHIPPED (mode)" if key == ship_key else ""
         print(f"    #cfg[{lbl}] = {n}{tag}")
 
 def report_ship(ship):
-    d = ship['dev_res']
-    print(f"\n################  LOFO  [{ship['method']}]  gap={d['gap']}  budget<={d['budget']}  ################")
-    print(f"  DEV OOF-TPR (HEADLINE) = {d['oof_tpr']:.3f}  ({d['ncaught']}/{d['n']})  "
+    d = ship['res']
+    print(f"\n################  LOFO SHIP  [{ship['method']}]  gap={d['gap']}  budget<={d['budget']}  ################")
+    print(f"  all-50 OOF-TPR (HEADLINE) = {d['oof_tpr']:.3f}  ({d['ncaught']}/{d['n']})  "
           f"Wilson95% [{d['wilson'][0]:.3f},{d['wilson'][1]:.3f}]   "
-          f"lead(patterns) n={len(d['leads'])} counts={dict(collections.Counter(d['leads']))}")
-    for name in ('mode', 'median'):
-        o = ship['candidates'][name]
-        star = " *SHIP*" if name == ship['shipped'] else "       "
-        print(f"  [{name:6s}]{star} TEST-TPR={o['test_tpr']:.3f} ({o['test_caught']}/{o['test_n']})  "
-              f"FP={o['total_fp']}  lead~{o['test_lead']:.2f}  cfg={o['knob']}")
-    print("  (TEST-TPR arbitrates MODE vs MEDIAN; DEV OOF-TPR is the honest generalization headline; "
-          "the all-50 in-sample TPR is intentionally NOT reported.)")
+          f"lead(frames) n={len(d['leads'])} counts={dict(collections.Counter(d['leads']))}")
+    inf = "   [INFEASIBLE: budget unmet on all 50]" if ship['infeasible'] else ""
+    print(f"  SHIPPED (mode) cfg = {ship['ship_cfg']}{inf}")
+    print("  (Shipped = MODE of the per-fold winners, threshold re-calibrated to budget B on all 50; the")
+    print("   reported number is the all-50 OOF-LOFO TPR, NOT the shipped config's in-sample TPR.)")
+    print_fold_winners(ship)
     print_cluster_diagnostic(ship)
 
 LOFO_SHIP = {}
 for _m in LOFO_METHODS:
     LOFO_SHIP[_m] = lofo_ship(_m, verbose=True)
     report_ship(LOFO_SHIP[_m])
-
 
 # ----------------------------------------------------------------------------
 
@@ -3377,8 +3365,7 @@ calc = compute_metric_early_predict(prediction_gap=LOFO_GAP, lower_bound=5)   # 
 prediction_gap = LOFO_GAP
 
 def lofo_shipped_cfg(method):
-    s = LOFO_SHIP[method]
-    return s['candidates'][s['shipped']]['knob']
+    return LOFO_SHIP[method]['ship_cfg']
 
 def _as_top(cfg):
     """Wrap a single shipped cfg into compare_pair's {'F1':[cfg],'F2':[cfg]} structure (F1==F2 here)."""
@@ -3387,7 +3374,7 @@ def _as_top(cfg):
 _allg = sorted(int(f) for f in gt_start_falls)
 print("=" * 90)
 print(f"LOFO SHIPPED configs -- head-to-head (gap={LOFO_GAP}). Per-method TP/FP/FN are IN-SAMPLE over all 50 (diagnostic);")
-print("the honest number is the DEV OOF-TPR from the arbitration cell.")
+print("the honest number is the all-50 OOF-TPR from the shipping cell.")
 print("=" * 90)
 _lofo_summary = {}
 for m in LOFO_METHODS:
@@ -3396,7 +3383,7 @@ for m in LOFO_METHODS:
     caught = set(int(_allg[t]) for t in tp)
     _lofo_summary[m] = dict(cfg=cfg, caught=caught, tp=len(tp), fp=len(fp), fn=len(fn))
     print(f"\n[{m}]  TP={len(tp):2d}  FP={len(fp):2d}  FN={len(fn):2d}   "
-          f"(DEV OOF-TPR={LOFO_SHIP[m]['dev_res']['oof_tpr']:.3f}, ship={LOFO_SHIP[m]['shipped']})\n   cfg={cfg}")
+          f"(all-50 OOF-TPR={LOFO_SHIP[m]['res']['oof_tpr']:.3f}, ship=mode)\n   cfg={cfg}")
 
 _BASE = 'velocity_weight'
 print("\n" + "-" * 90)
@@ -3485,16 +3472,8 @@ COMPARE_PAIRS = [
 COMPARE_SKIP = set()
 
 # ---------------------------------------------------------------------------------------------------------
-LOFO_CACHE = {}   # (canonical_method, gap, budget) -> run_lofo result (carries per_fall)
-
-def lofo_cached(method, gap=COMP_GAP, budget=COMP_BUDGET, verbose=True):
-    """run_lofo over ALL 50 falls once per (method, gap, budget); cache by canonical method."""
-    key = (canonical_method(method), gap, budget)
-    if key not in LOFO_CACHE:
-        res = run_lofo(method, gap=gap, budget=budget, fold_gts=None, verbose=verbose)
-        assert 'per_fall' in res, "run the REFACTORED LOFO selector cell first (run_lofo must return per_fall)"
-        LOFO_CACHE[key] = res
-    return LOFO_CACHE[key]
+# LOFO_CACHE + lofo_cached live in the LOFO selector cell (shared with the shipping cell so the heavy
+# LOFO computes once). Do NOT re-init LOFO_CACHE here -- it would wipe the shipping cell's cached results.
 
 def _pct_ci(samples, lo=2.5, hi=97.5):
     return (float(np.percentile(samples, lo)), float(np.percentile(samples, hi)))
