@@ -3041,20 +3041,8 @@ clf_vz    = np.asarray(centroidVz_history, dtype=float)
 CLF_FEATS = ['disp', 'slope', 'centroidVz']
 clf_X     = np.column_stack([clf_disp, clf_slope, clf_vz])
 
-# --- labels: 1 = pre-impact onset [F-lb, F-1]; 0 = clean DS2-normal; -1 = excluded (ambiguous) ---
-clf_y = np.full(clf_N, -1, dtype=int)
-_near = np.zeros(clf_N, dtype=bool)
-for f in _F:
-    _near[max(0, int(f) - CLF_GUARD): min(clf_N, int(f) + CLF_GUARD + 1)] = True
-for i in range(clf_N):
-    if (not _near[i]) and (i not in _ong):
-        clf_y[i] = 0
-for f in _F:
-    for i in range(int(f) - CLF_LOWER_BOUND, int(f)):
-        if 0 <= i < clf_N and i not in _ong:
-            clf_y[i] = 1
-
-# --- _isfall: connected fall-regions (incl. guard, extended over the on-ground plateau) ---
+# --- _isfall: connected fall-regions (incl. guard, extended over the on-ground plateau). Computed
+# BEFORE the labels so clf_y=0 can be defined as EXACTLY ~_isfall (see the labels block). ---
 _isfall = np.zeros(clf_N, dtype=bool)
 for f in _F:
     lo = max(0, int(f) - CLF_GUARD)
@@ -3063,6 +3051,20 @@ for f in _F:
         hi += 1
     hi = min(clf_N - 1, hi + CLF_GUARD)
     _isfall[lo:hi + 1] = True
+
+# --- labels: 1 = pre-impact onset [F-lb, F-1]; 0 = clean normal = EXACTLY ~_isfall (outside every fall
+# region incl. its guard band + on-ground extension); -1 = excluded (the guard bands + on-ground). clf_y=0
+# keys off ~_isfall, NOT the symmetric [F-GUARD, F+GUARD]: otherwise the right guard band beyond the
+# on-ground plateau (patterns in (F+GUARD, ong_end+GUARD]) would be labeled-0 yet sit INSIDE a fall group,
+# where the radius-9 normal<->normal purge can't reach it -- and it lies 1 pattern from the next normal
+# block across the group seam, tripping the leakage unit-check. Excluding it (like the left guard band) is
+# also the honest label: the post-fall recovery band is ambiguous, not clean normal. ---
+clf_y = np.full(clf_N, -1, dtype=int)
+clf_y[~_isfall] = 0
+for f in _F:
+    for i in range(int(f) - CLF_LOWER_BOUND, int(f)):
+        if 0 <= i < clf_N and i not in _ong:
+            clf_y[i] = 1
 
 # --- groups: each fall-region is one atomic group; each normal stretch is tiled into contiguous
 # L=50-pattern blocks (a trailing block < CLF_BLOCK_MIN merges into the previous block ONLY when the

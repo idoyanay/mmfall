@@ -40,7 +40,13 @@
 - **Purge normal↔normal seams only — skip fall↔normal seams.** `CLF_GUARD` already isolates the labeled
   positives from neighboring normal blocks on **both** sides (previous block ends `F−21`, first positive
   `F−10` → gap **11 ≥ 10**; next block ≥ 22 away). The only fall-seam overlaps involve excluded `−1`
-  guard patterns, whose scores sit outside the detector's decision window → harmless.
+  guard patterns, whose scores sit outside the detector's decision window → harmless. **This rests on
+  labeling `clf_y = 0` over exactly `~_isfall`** (the complement of every fall region incl. guard +
+  on-ground extension), *not* a symmetric `[F−guard, F+guard]` mask: otherwise the right guard band beyond
+  the on-ground plateau is labeled `0` yet sits **inside the fall group**, where the normal↔normal purge
+  can't reach it — leaving it 1 pattern from the next normal block across the seam (a leak the unit-check
+  catches). Excluding it (`−1`, like the left guard band) is both the fix and the honest label (post-fall
+  recovery is ambiguous, not clean normal).
 - **The purge never removes a positive** — positives live in fall-groups (purge skipped there) and normal
   blocks are pure label-0 by construction. So it only thins the over-abundant **negative** class
   (≈ `0.36/k` of train ≈ **3.6 % at k=10**) → negligible effect on a 3-feature logistic.

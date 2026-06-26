@@ -60,9 +60,14 @@ A tiny, regularized **logistic regression**, trained and evaluated **leakage-fre
   this is honest on the cached `(N,10,64,4)` tensor; no `load_bin` change), the onset `slope` (OLS slope
   of per-frame std across the 10 frames), and `centroidVz`.
 - **Labels:** `1` on the pre-impact onset window `[F − lower_bound, F − 1]` (on-ground frames excluded);
-  `0` on **clean DS2-normal** (far from any fall and not on-ground); the ambiguous band is excluded from
-  training. Negatives are **DS2-normal only** (domain-matched) — using DS0 negatives would let the model
-  separate DS0-vs-DS2 recording cues instead of fall-vs-normal.
+  `0` on **clean DS2-normal**, defined as **exactly `~_isfall`** — outside *every* fall region (its guard
+  band **and** the on-ground extension); the rest (both guard bands + on-ground) is excluded (`−1`).
+  Defining `0` as `~_isfall` (not a symmetric `[F−guard, F+guard]`) is **load-bearing for leakage**: it
+  keeps every labeled-`0` pattern inside a *normal block*, so the radius-9 normal↔normal purge (below) can
+  protect it. Were the right guard band beyond the on-ground plateau labeled `0` instead, those patterns
+  would sit *inside a fall group* (unreachable by the purge) one index from the next normal block across the
+  group seam — a leak the unit-check catches. Negatives are **DS2-normal only** (domain-matched) — using DS0
+  negatives would let the model separate DS0-vs-DS2 recording cues instead of fall-vs-normal.
 - **Groups:** every index belongs to exactly one group. **Fall regions are atomic** — each connected
   fall-region (`[F−guard, on-ground-end+guard]`, overlapping ones merged) is one group. **Normal stretches
   between falls are tiled into fixed `L=50`-pattern blocks** (`CLF_BLOCK_L=50`; a trailing block shorter

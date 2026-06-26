@@ -149,7 +149,10 @@ Token map (old name → token):
   normal↔normal train-side purge** (`CLF_PURGE_RADIUS=9`). Stratifying on per-pattern fall-region
   membership (`_isfall`) balances the label-1 pattern mass across folds (≈5 falls/fold is an *emergent*
   consequence of similarly-sized fall groups, not a direct objective); the invariant
-  `CLF_GUARD ≥ CLF_LOWER_BOUND + CLF_PURGE_RADIUS` (20 ≥ 19) lets the fall↔normal seam skip purging.
+  `CLF_GUARD ≥ CLF_LOWER_BOUND + CLF_PURGE_RADIUS` (20 ≥ 19) lets the fall↔normal seam skip purging —
+  provided `clf_y = 0` is labeled over exactly `~_isfall`, so the right guard band beyond the on-ground
+  plateau is excluded (`−1`) rather than mislabeled normal *inside* a fall group (where the purge can't
+  reach it, which would otherwise trip the leakage unit-check at the group seam).
   StratifiedGroupKFold still keeps each group whole-in-fold, so the radius-9 leakage argument is
   unchanged. This same partition (`CLF_FOLDS`/`fold_of`, built once in Cell 33) is **reused, never
   re-split**, by the §29–§31 eval.
