@@ -3003,17 +3003,29 @@ if p0_SHOW_PER_FALL and len(p0_F) > 0:
 # ===== SECTION: Doppler onset classifier (clf_weight) — prereqs: SETUP (cells 1-10) =====
 # Leakage-free per-frame fall-onset probability `clf_score_history`, consumed by the clf_weight
 # token to scale the effective anomaly threshold. Padding-immune Doppler features; out-of-fold
-# GroupKFold-by-event so every score comes from a model that never saw that fall (stride-1 windows
-# overlap 9/10 frames, so a random split would leak). Negatives are DS2-normal only (domain-matched).
+# StratifiedGroupKFold so every score comes from a model that never saw that fall (stride-1 windows
+# overlap 9/10 frames, so a random split would leak). Normal stretches are tiled into fixed L=50
+# blocks (balanced folds) and a per-fold train-side radius-9 purge kills the 9-frame seam leak.
+# Negatives are DS2-normal only (domain-matched).
+import sklearn
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
-from sklearn.model_selection import GroupKFold
+from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.metrics import roc_auc_score
 
-CLF_LOWER_BOUND = 5      # pre-impact onset window is [F-CLF_LOWER_BOUND, F-1]
-CLF_GUARD       = 20     # frames each side of a fall quarantined into its event group
-CLF_DOP         = 3      # Doppler channel index in (delta_x, delta_y, z, Doppler)
-CLF_K           = 5      # GroupKFold folds
+CLF_LOWER_BOUND  = 10     # pre-impact onset window is [F-CLF_LOWER_BOUND, F-1] (= 1 s @ 10 fps)
+CLF_GUARD        = 20     # frames each side of a fall quarantined into its event group
+CLF_DOP          = 3      # Doppler channel index in (delta_x, delta_y, z, Doppler)
+CLF_K            = 10     # StratifiedGroupKFold folds (90/10 train ratio; shared with the eval stage)
+CLF_BLOCK_L      = 50     # normal stretches are tiled into contiguous L=50-pattern blocks
+CLF_BLOCK_MIN    = 25     # a trailing block < this many patterns merges into the previous block
+CLF_PURGE_RADIUS = 9      # per-fold train-side purge radius (stride-1 frame-footprint overlap = 9)
+
+# Invariant (written against the constants so the two can't drift): the guard band on each side of a
+# fall must exceed the onset window + purge radius, so the previous normal block ends >= radius+1
+# patterns before the first labeled positive => the fall<->normal seam never needs purging.
+assert CLF_GUARD >= CLF_LOWER_BOUND + CLF_PURGE_RADIUS, \
+    "CLF_GUARD must cover the onset window + purge radius (20 >= 10+9 = 19)"
 
 _cd   = np.array(inferencedata)                                       # (N, 10, 64, 4)
 clf_N = _cd.shape[0]
@@ -3042,9 +3054,7 @@ for f in _F:
         if 0 <= i < clf_N and i not in _ong:
             clf_y[i] = 1
 
-# --- groups: connected fall-regions (incl. guard) merge into one group; each normal stretch is its
-# own group. Contiguous-block assignment guarantees a fall's onset is never split across groups
-# (which would leak) and that every index belongs to exactly one group. ---
+# --- _isfall: connected fall-regions (incl. guard, extended over the on-ground plateau) ---
 _isfall = np.zeros(clf_N, dtype=bool)
 for f in _F:
     lo = max(0, int(f) - CLF_GUARD)
@@ -3053,27 +3063,93 @@ for f in _F:
         hi += 1
     hi = min(clf_N - 1, hi + CLF_GUARD)
     _isfall[lo:hi + 1] = True
+
+# --- groups: each fall-region is one atomic group; each normal stretch is tiled into contiguous
+# L=50-pattern blocks (a trailing block < CLF_BLOCK_MIN merges into the previous block ONLY when the
+# stretch already has >= 2 blocks). Contiguous-block assignment guarantees a fall's onset is never
+# split across groups (which would leak) and that every index belongs to exactly one group. ---
 clf_groups = np.full(clf_N, -1, dtype=int)
+_blk_is_normal = []
 _gid = 0
 i = 0
 while i < clf_N:
     j = i
     while j < clf_N and _isfall[j] == _isfall[i]:
         j += 1
-    clf_groups[i:j] = _gid
-    _gid += 1
+    if _isfall[i]:                                                    # fall region: one atomic group
+        clf_groups[i:j] = _gid; _blk_is_normal.append(False); _gid += 1
+    else:                                                            # normal stretch: L=50 blocks
+        _starts = list(range(i, j, CLF_BLOCK_L))
+        if len(_starts) >= 2 and (j - _starts[-1]) < CLF_BLOCK_MIN:
+            _starts.pop()                                            # merge a short trailing block
+        for _bi, _s in enumerate(_starts):
+            _e = _starts[_bi + 1] if _bi + 1 < len(_starts) else j
+            clf_groups[_s:_e] = _gid; _blk_is_normal.append(True); _gid += 1
     i = j
-assert (clf_groups >= 0).all(), "every index must belong to a group"
+clf_block_is_normal = np.array(_blk_is_normal, dtype=bool)           # gid -> True if a normal block
+normal_pattern_mask = ~_isfall                                       # pattern -> in a normal block
+assert (clf_groups >= 0).all() and len(clf_block_is_normal) == _gid, \
+    "every pattern must belong to exactly one group, one block_is_normal flag per group"
 
-# --- out-of-fold prediction: train on labeled-train, score ALL held-out indices ---
+# --- shared partition: StratifiedGroupKFold(10) + per-fold train-side radius-9 purge ---
+# StratifiedGroupKFold keeps each group whole-in-fold (so the radius-9 leakage argument is unchanged
+# vs plain GroupKFold) AND balances the stratification label across folds. We stratify on per-pattern
+# fall-region membership (groups are class-homogeneous: fall groups all-1, normal blocks all-0), so it
+# equalizes the label-1 PATTERN mass per fold; ~even fall-EVENT count per fold is an emergent
+# consequence of the fall groups being similarly sized (not a direct objective). shuffle=False =>
+# deterministic given (strat_y, groups); built once and reused by the eval stage (which never re-splits).
+def _purged_folds(groups, normal_mask, strat_y, k=CLF_K, radius=CLF_PURGE_RADIUS):
+    """StratifiedGroupKFold split with a per-fold train-side purge of normal patterns within `radius`
+    of a normal-test pattern. Only normal-train candidates are measured (to normal-test only), so
+    positives are never purged and fall<->normal seams are skipped (the invariant covers them). Test
+    sets are the raw splitter test sets => coverage preserved (every pattern scored once)."""
+    folds = []
+    skf = StratifiedGroupKFold(n_splits=k, shuffle=False)             # deterministic; balances strat_y
+    for tr, te in skf.split(np.arange(len(groups)), strat_y, groups=groups):
+        te_norm = np.sort(te[normal_mask[te]])                        # normal-block test patterns
+        keep = np.ones(len(tr), bool)
+        if len(te_norm):
+            trn = normal_mask[tr]                                     # which train patterns are normal
+            p = tr[trn]                                               # candidate train normals only
+            pos = np.searchsorted(te_norm, p)
+            dl = np.where(pos > 0,            p - te_norm[np.maximum(pos - 1, 0)],           radius + 1)
+            dr = np.where(pos < len(te_norm), te_norm[np.minimum(pos, len(te_norm) - 1)] - p, radius + 1)
+            keep[np.where(trn)[0][np.minimum(dl, dr) <= radius]] = False   # purge normal<->normal only
+        folds.append((tr[keep], te))
+    return folds
+
+CLF_FOLDS = _purged_folds(clf_groups, normal_pattern_mask, _isfall.astype(int))
+fold_of = np.empty(clf_N, int)
+for _f, (_, _te) in enumerate(CLF_FOLDS):
+    fold_of[_te] = _f                                                 # pattern -> fold (groups whole)
+
+# --- out-of-fold prediction: train on labeled (already-purged) train, score ALL held-out indices ---
 def _make_clf():
     return LogisticRegression(penalty='elasticnet', solver='saga', l1_ratio=0.5, C=1.0,
                               class_weight='balanced', max_iter=5000)
 
 _labeled = clf_y >= 0
 clf_score_arr = np.zeros(clf_N)
-for _tr, _te in GroupKFold(n_splits=CLF_K).split(np.arange(clf_N), groups=clf_groups):
-    _trl = _tr[_labeled[_tr]]
+for _tr, _te in CLF_FOLDS:
+    _trl = _tr[_labeled[_tr]]                                         # labeled patterns of the purged train
+    # leakage unit-check: no labeled-train pattern within distance < 10 of any labeled-test pattern.
+    # Distance 10 is the admissible minimum (radius-9 purge => surviving normal<->normal pairs are
+    # >= 10 apart = no shared frame; positive<->anything >= 11 by the guard invariant). A violation is
+    # dist <= 9, so the comparator is `dist < 10` (NOT <= 10) — a legitimate exactly-10 pair is fine.
+    _tel = _te[_labeled[_te]]
+    if len(_trl) and len(_tel):
+        _tels = np.sort(_tel)
+        _ps   = np.searchsorted(_tels, _trl)
+        _dl   = np.where(_ps > 0,           _trl - _tels[np.maximum(_ps - 1, 0)],          10)
+        _dr   = np.where(_ps < len(_tels),  _tels[np.minimum(_ps, len(_tels) - 1)] - _trl, 10)
+        _dist = np.minimum(_dl, _dr)
+        _bad  = np.where(_dist < 10)[0]
+        if len(_bad):
+            _k = int(_bad[0]); _tri = int(_trl[_k])               # offending train pattern
+            _pk = int(_ps[_k])                                    # nearer test pattern (left if _dl<=_dr)
+            _tj = int(_tels[_pk - 1]) if (_dl[_k] <= _dr[_k] and _pk > 0) else int(_tels[min(_pk, len(_tels) - 1)])
+            raise AssertionError(f"leakage: labeled train pattern within {int(_dist[_k])} (<10) of a "
+                                 f"labeled-test pattern (train_idx={_tri}, test_idx={_tj}, dist={int(_dist[_k])})")
     _scaler = StandardScaler().fit(clf_X[_trl])
     _m = _make_clf().fit(_scaler.transform(clf_X[_trl]), clf_y[_trl])
     clf_score_arr[_te] = _m.predict_proba(_scaler.transform(clf_X[_te]))[:, 1]
@@ -3094,10 +3170,23 @@ _oof_vig,   _tr_vig   = _auc(clf_score_arr, _pre, _vig),   _auc(_insample, _pre,
 _oof_quiet, _tr_quiet = _auc(clf_score_arr, _pre, _quiet), _auc(_insample, _pre, _quiet)
 _oof_all              = _auc(clf_score_arr, _pre, _norm)
 print("=" * 80)
-print("clf_weight onset classifier  |  leakage-free OOF GroupKFold-by-event")
+print("clf_weight onset classifier  |  leakage-free OOF StratifiedGroupKFold(10), L=50 blocks + radius-9 purge")
+print(f"sklearn {sklearn.__version__}")
 print("=" * 80)
+_n_fall_groups   = int((~clf_block_is_normal).sum())
+_n_normal_blocks = int(clf_block_is_normal.sum())
 print(f"N={clf_N}  falls={len(_F)}  positives={int((clf_y == 1).sum())}  "
-      f"negatives={int((clf_y == 0).sum())}  excluded={int((clf_y == -1).sum())}  groups={_gid}")
+      f"negatives={int((clf_y == 0).sum())}  excluded={int((clf_y == -1).sum())}  groups={_gid} "
+      f"(fall-groups={_n_fall_groups}, normal-blocks={_n_normal_blocks})")
+print(f"patterns/fold = {[len(_te) for _, _te in CLF_FOLDS]}")
+# falls-per-fold: confirms the stratification balanced fall EVENTS (emergent — the splitter equalizes
+# label-1 pattern mass; even fall-event count follows from the fall groups being similarly sized).
+_allF = np.array(sorted(int(x) for x in gt_start_falls))
+assert (~clf_block_is_normal[clf_groups[_allF]]).all(), "every GT fall must land in a fall group (not a normal block)"
+_falls_per_fold = np.bincount(fold_of[_allF], minlength=CLF_K)
+print(f"falls/fold    = {_falls_per_fold.tolist()}")
+assert (_falls_per_fold >= 1).all(), \
+    f"every fold must hold >= 1 fall (StratifiedGroupKFold under-balanced): {_falls_per_fold.tolist()}"
 print(f"OOF   AUC  pre vs vigorous (top34%) = {_oof_vig:.3f}   pre vs quiet (bot34%) = {_oof_quiet:.3f}   pre vs all-normal = {_oof_all:.3f}")
 print(f"train AUC  pre vs vigorous (top34%) = {_tr_vig:.3f}   pre vs quiet (bot34%) = {_tr_quiet:.3f}   "
       f"(train-OOF gap: vig={_tr_vig - _oof_vig:+.3f}, quiet={_tr_quiet - _oof_quiet:+.3f}; large => overfit)")
@@ -3413,227 +3502,514 @@ except Exception as _e:
 # ----------------------------------------------------------------------------
 
 # Cell 37
-# ===== SECTION (§26): OOF two-metric comparison toolkit — prereqs: SETUP + Comparison toolkit + clf classifier (§24) + the REFACTORED LOFO selector (run_lofo returns per_fall) =====
-# Honest replacement for the parked in-sample F1/F2 comparison cells. Ranks the composable token methods
-# with the two CO-PRIMARY metrics from evaluation_protocol.md, all at ONE operating point fixed in advance:
-#   Metric 1  Sensitivity @ <=B false-alarm clusters -- OOF leave-one-fall-out catch rate (run_lofo),
-#             single-method Wilson CI (_wilson), PAIRED-bootstrap dTPR CI for A/B (one resample of the
-#             falls applied to BOTH; CI excludes 0 => significant).  [evaluation_protocol.md §4]
-#   Metric 2  Earliness @ the matched operating point -- median lead, compared PAIRED on the intersection
-#             of falls BOTH methods catch, via Wilcoxon signed-rank + paired-bootstrap median-dlead CI. [§5]
-# Dominance only if A is >= B on BOTH axes within CIs; otherwise a trade-off is surfaced (§6). Every number
-# is out-of-fold -- the in-sample TP/FP/FN in cell 46 / the parked cells are diagnostics only.
-# Reuses run_lofo / _wilson / lead_time_for_fall / lofo_calibrate / canonical_method (LOFO selector cell).
-from scipy.stats import wilcoxon
+# ===== SECTION (§29): confusion-matrix evaluation (block-FP + causal-TP; two flows) — prereqs: SETUP + clf classifier (Cell 33) + LOFO selector/shipping (Cells 34-35) =====
+# A per-group confusion-matrix select/test that REUSES the shared StratifiedGroupKFold(10) partition from
+# Cell 33 (CLF_FOLDS/fold_of) -- never re-splits. Each held-out fold contributes TP/FN from ITS fall groups
+# (causal window [F-EVAL_LB, F-EVAL_GAP]) and FP/TN from ITS normal L=50 blocks (a block is FP iff >=1 of its
+# patterns fires). Selection runs on the other 9 folds; the chosen (knob, anomaly_thr) is applied to the
+# held-out fold; pooling all 10 held-out folds gives ONE OOF confusion matrix per flow. Two parallel flows
+# differ ONLY in the config-selection score: Flow A maximizes Accuracy, Flow B maximizes F1.
+# This is DISTINCT from the LOFO cells 34-36 (leave-one-fall-out under an FP-cluster budget; no TN, no
+# confusion matrix). The only things reused from those cells are FOLDING-AGNOSTIC utilities: lofo_knob_grid
+# (knob-grid builder), lofo_scores (a detect_falls(return_scores=True) wrapper over the whole series),
+# aggregate_mode (MODE of per-fold winners) -- their 'lofo_' names are historical and impose no folding.
+# Footgun: the causal-TP window uses the DETECTOR's lower_bound=5, NOT CLF_LOWER_BOUND=10.
+# NOTE: standalone accel_weight / clf_weight ride RAW-DROP candidates (no velocity extrapolation => no
+# velocity earliness), so they are NOT apples-to-apples with the velocity_weight curves; surfaced in §30/§31.
 
-# --- design choices FIXED IN ADVANCE (evaluation_protocol.md §0/§2.1); set here, never per comparison ---
-COMP_GAP       = 2      # prediction_gap (frames) -- the shipped LOFO gap
-COMP_BUDGET    = 3      # false-alarm budget B: <=3 FP clusters over DS2 (the caregiver-nuisance ceiling)
-COMP_NBOOT     = 2000   # bootstrap replicates
-COMP_SEED      = 0      # RNG seed so every CI reproduces exactly
-COMP_MIN_PAIRS = 6      # min intersection size to trust a Wilcoxon p / count the lead axis in the verdict
-FRAME_DT       = 0.1    # s per frame (10 fps): lead frames -> seconds
+EVAL_GAP       = 2                                   # prediction_gap (frames) -- the shipped LOFO gap
+EVAL_LB        = 5                                   # detector lower_bound; causal-TP window is [F-EVAL_LB, F-EVAL_GAP]
+EVAL_THR_GRID  = _THR_GRID                           # reuse Cell 34's np.arange(0,10,0.1); calibrated thr snaps here
+EVAL_METHODS   = ['velocity_weight', 'velocity_weight+accel_weight', 'velocity_weight+clf_weight',
+                  'velocity_weight+accel_weight+clf_weight', 'accel_weight', 'clf_weight']
+EVAL_BASELINE  = 'drop'                              # bare raw-drop curve on the ROC
+calc_eval      = compute_metric_early_predict(prediction_gap=EVAL_GAP, lower_bound=EVAL_LB)
 
-# Distinct methods to characterize (each run through LOFO ONCE, cached). accel_gate token intentionally excluded.
-COMPARE_METHODS = [
-    'drop',
-    'velocity_weight',
-    'velocity_weight+accel_extrapolation',
-    'velocity_weight+accel_weight',
-    'velocity_weight+clf_weight',
-    'velocity_weight+accel_weight+clf_weight',
-    'accel_weight',
-    'clf_weight',
-]
-# Comparison pairs grouped by question. Each (A, B) asks "is A better than B?".
-COMPARE_PAIRS = [
-    ("Anchor + token marginals (vs velocity_weight)", [
-        ('velocity_weight', 'drop'),
-        ('velocity_weight+accel_weight', 'velocity_weight'),
-        ('velocity_weight+clf_weight', 'velocity_weight'),
-        ('velocity_weight+accel_extrapolation', 'velocity_weight'),
-    ]),
-    ("Standalone weights vs the raw-drop base", [
-        ('accel_weight', 'drop'),
-        ('clf_weight', 'drop'),
-    ]),
-    ("Stacking (the full triple)", [
-        ('velocity_weight+accel_weight+clf_weight', 'velocity_weight+accel_weight'),
-        ('velocity_weight+accel_weight+clf_weight', 'velocity_weight+clf_weight'),
-        ('velocity_weight+accel_weight+clf_weight', 'velocity_weight'),
-    ]),
-    ("Cross-channel", [
-        ('velocity_weight+accel_weight', 'velocity_weight+clf_weight'),
-        ('velocity_weight+accel_extrapolation', 'velocity_weight+accel_weight'),
-    ]),
-]
-# Methods to skip on a slow session (drops the method AND any pair using it). The triple's grid is
-# ~1875 knob-combos x 50 folds (~25x bare velocity_weight). e.g. {'velocity_weight+accel_weight+clf_weight'}.
-COMPARE_SKIP = set()
+# --- group metadata: REUSE Part A exports (CLF_FOLDS/fold_of/clf_groups/clf_block_is_normal); do NOT re-split ---
+allF = np.array(sorted(int(x) for x in gt_start_falls))
+assert (~clf_block_is_normal[clf_groups[allF]]).all(), "every GT fall must land in a fall group (not a normal block)"
+normal_gids = [int(g) for g in range(len(clf_block_is_normal)) if clf_block_is_normal[g]]
+# block_lo/hi: inclusive [min, max] pattern index per normal group, computed once via a single pass.
+block_lo, block_hi = {}, {}
+_order = np.argsort(clf_groups, kind='stable')                       # group patterns -> contiguous runs
+_sg = clf_groups[_order]
+_edges = np.r_[0, np.where(np.diff(_sg) != 0)[0] + 1, len(_sg)]
+for _a, _b in zip(_edges[:-1], _edges[1:]):                          # one run = one group (groups are contiguous)
+    _g = int(_sg[_a])
+    if clf_block_is_normal[_g]:
+        _idx = _order[_a:_b]
+        block_lo[_g] = int(_idx.min()); block_hi[_g] = int(_idx.max())
+fold_of_fall  = {int(F): int(fold_of[int(F)]) for F in allF}         # fall pattern F -> fold
+fold_of_block = {g: int(fold_of[block_lo[g]]) for g in normal_gids}  # normal block g -> fold (whole-group)
+nF, nB = len(allF), len(normal_gids)
+print(f"[§29] eval groups: {nF} fall groups, {nB} normal L=50 blocks; folds (StratifiedGroupKFold) = {CLF_K}")
+print(f"      causal-TP window = [F-{EVAL_LB}, F-{EVAL_GAP}] (detector lower_bound); block-FP = >=1 flagged pattern")
 
-# ---------------------------------------------------------------------------------------------------------
-# LOFO_CACHE + lofo_cached live in the LOFO selector cell (shared with the shipping cell so the heavy
-# LOFO computes once). Do NOT re-init LOFO_CACHE here -- it would wipe the shipping cell's cached results.
 
-def _pct_ci(samples, lo=2.5, hi=97.5):
-    return (float(np.percentile(samples, lo)), float(np.percentile(samples, hi)))
-
-def paired_delta_tpr(rA, rB, n_boot=COMP_NBOOT, seed=COMP_SEED):
-    """Metric 1 (A/B): paired-bootstrap CI on dTPR = TPR_A - TPR_B over ALL falls (a miss is a real 0).
-    One resample of the falls applied to BOTH methods per replicate (evaluation_protocol.md §4)."""
-    assert (rA['gap'], rA['budget']) == (rB['gap'], rB['budget']), "compare at the SAME gap & budget"
-    assert set(rA['per_fall']) == set(rB['per_fall']), "dTPR needs both methods scored on the same fall set"
-    keys = sorted(rA['per_fall'])
-    cA = np.array([1.0 if rA['per_fall'][k]['caught'] else 0.0 for k in keys])
-    cB = np.array([1.0 if rB['per_fall'][k]['caught'] else 0.0 for k in keys])
-    n = len(keys)
-    rng = np.random.default_rng(seed)
-    boot = np.empty(n_boot)
-    for b in range(n_boot):
-        idx = rng.integers(0, n, n)                 # ONE resample -> both methods
-        boot[b] = cA[idx].mean() - cB[idx].mean()
-    return dict(dtpr=float(cA.mean() - cB.mean()), ci=_pct_ci(boot), n=n)
-
-def paired_lead(rA, rB, n_boot=COMP_NBOOT, seed=COMP_SEED, min_pairs=COMP_MIN_PAIRS):
-    """Metric 2 (A/B): on the intersection of falls BOTH catch (finite leads), d = lead_A - lead_B (frames;
-    +ve => A earlier). Wilcoxon signed-rank p + paired-bootstrap CI on the median d (evaluation_protocol.md §5)."""
-    pf_a, pf_b = rA['per_fall'], rB['per_fall']
-    keys = sorted(k for k in pf_a
-                  if pf_a[k]['caught'] and pf_b[k]['caught']
-                  and np.isfinite(pf_a[k]['lead']) and np.isfinite(pf_b[k]['lead']))
-    d = np.array([pf_a[k]['lead'] - pf_b[k]['lead'] for k in keys], dtype=float)
-    n = len(d)
-    if n == 0:
-        return dict(med=float('nan'), ci=(float('nan'), float('nan')), p=float('nan'), n=0)
-    med = float(np.median(d))
-    if n < min_pairs:                       # too few pairs for a meaningful p; the CI is the finding
-        p = float('nan')
-    elif np.allclose(d, 0.0):               # no difference -> Wilcoxon undefined
-        p = 1.0
+def knob_flag_thr(scored):
+    """Per-fall and per-block FLAG-THRESHOLDS from a knob's fold/threshold-independent (det, score) list:
+    fall F is a TP at anomaly_thr T iff max score over dets in [F-EVAL_LB, F-EVAL_GAP] >= T; normal block g
+    is an FP iff max score over dets in [block_lo, block_hi] >= T. Both windows INCLUSIVE (left-search on lo,
+    right-search on hi) -- matches find_tpfpfn's `window_start <= det <= window_end` (mmpredict.py:1052-1054).
+    Returns (fF, fB) dicts {F/g: max-score-or--inf}; the threshold sweep is then pure counting on these."""
+    if len(scored):
+        d = np.array([x[0] for x in scored]); s = np.array([x[1] for x in scored], dtype=float)
+        o = np.argsort(d); d, s = d[o], s[o]
     else:
-        try:
-            p = float(wilcoxon(d, zero_method='wilcox', alternative='two-sided').pvalue)
-        except ValueError:
-            p = float('nan')
-    if n < 2:                               # single pair -> no interval
-        return dict(med=med, ci=(float('nan'), float('nan')), p=p, n=n)
-    rng = np.random.default_rng(seed)
-    boot = np.empty(n_boot)
-    for b in range(n_boot):
-        idx = rng.integers(0, n, n)
-        boot[b] = np.median(d[idx])
-    return dict(med=med, ci=_pct_ci(boot), p=p, n=n)
+        d = np.array([], dtype=int); s = np.array([], dtype=float)
+    def mx(lo, hi):                                                  # max score over dets in INCLUSIVE [lo, hi]
+        a = np.searchsorted(d, lo, 'left'); b = np.searchsorted(d, hi, 'right')
+        return float(s[a:b].max()) if b > a else -np.inf
+    fF = {int(F): mx(int(F) - EVAL_LB, int(F) - EVAL_GAP) for F in allF}
+    fB = {g: mx(block_lo[g], block_hi[g]) for g in normal_gids}
+    return fF, fB
 
-def _axis(ci):
-    """CI sign vs 0: 'A' if strictly >0, 'B' if strictly <0, else 'tie' (contains 0 or nan)."""
-    lo, hi = ci
-    if lo != lo or hi != hi:
-        return 'tie'
-    if lo > 0: return 'A'
-    if hi < 0: return 'B'
-    return 'tie'
 
-def verdict(tpr_axis, lead_axis):
-    """3x3 dominance table (delta = A - B). A dominates iff it wins >=1 axis and is not the loser on the
-    other; opposite wins => trade-off; both tie => inconclusive (evaluation_protocol.md §6)."""
-    pair = (tpr_axis, lead_axis)
-    if pair in {('A', 'A'), ('A', 'tie'), ('tie', 'A')}: return "A dominates (>= on both axes within CIs)"
-    if pair in {('B', 'B'), ('B', 'tie'), ('tie', 'B')}: return "B dominates (>= on both axes within CIs)"
-    if pair in {('A', 'B'), ('B', 'A')}:                 return "TRADE-OFF (one more sensitive, the other earlier)"
-    return "inconclusive (CIs contain 0 on both axes)"
+def cells_over_grid(fF, fB, F_subset, blk_subset, grid=EVAL_THR_GRID):
+    """Vectorized confusion-matrix counts over the whole anomaly-thr `grid` for a subset of falls/blocks.
+    #{flag >= T} = n - searchsorted(sort(flags), T, 'left'): side='left' is LOAD-BEARING (it counts
+    flags STRICTLY LESS than T, so n - that = #{>= T}, matching detect_falls' `loss >= thr`; 'right' would
+    give #{> T} and break the >= equivalence at ties). -inf flags (no det in window) never count at T>=0."""
+    fv = np.sort(np.array([fF[int(F)] for F in F_subset], dtype=float)) if len(F_subset) else np.array([], float)
+    bv = np.sort(np.array([fB[g]      for g in blk_subset], dtype=float)) if len(blk_subset) else np.array([], float)
+    nf, nb = len(fv), len(bv)
+    TP = nf - np.searchsorted(fv, grid, side='left')                 # falls flagged
+    FP = nb - np.searchsorted(bv, grid, side='left')                 # normal blocks flagged
+    FN = nf - TP
+    TN = nb - FP
+    return dict(TP=TP, FP=FP, FN=FN, TN=TN)
 
-def _ci(ci, fmt='.3f'):
-    return f"[{ci[0]:{fmt}}, {ci[1]:{fmt}}]"
 
-def method_headline(method, gap=COMP_GAP, budget=COMP_BUDGET, verbose=True):
-    """Single-method Metric-1 headline + median lead (OOF only)."""
-    r = lofo_cached(method, gap, budget, verbose=verbose)
-    leads = np.array(r['leads'], dtype=float)
-    mf = float(np.median(leads)) if len(leads) else float('nan')
-    return dict(method=r['method'], oof_tpr=r['oof_tpr'], ncaught=r['ncaught'], n=r['n'],
-                wilson=r['wilson'], med_lead_f=mf, med_lead_s=mf * FRAME_DT, n_lead=len(leads))
+def flow_score(metric, tp, fp, fn, tn):
+    """Scalar flow score: 'acc' -> (TP+TN)/N (a (TP-FP) proxy under the huge constant TN); 'f1' -> F1
+    (TN-blind; the headline). F1 reuses fbeta (Cell 31) so it matches the vectorized form exactly."""
+    if metric == 'acc':
+        n = tp + fp + fn + tn
+        return (tp + tn) / n if n else 0.0
+    if metric == 'f1':
+        return fbeta(tp, fp, fn, 1.0)
+    raise ValueError(f"unknown flow metric {metric!r}")
 
-def compare_oof(mA, mB, gap=COMP_GAP, budget=COMP_BUDGET, n_boot=COMP_NBOOT, seed=COMP_SEED):
-    """Print the two-metric A/B block (evaluation_protocol.md §6/§7) and return the numbers.
-    A = first method, B = second; +dTPR => A more sensitive, +dlead => A fires earlier."""
-    rA = lofo_cached(mA, gap, budget)
-    rB = lofo_cached(mB, gap, budget)
-    dt = paired_delta_tpr(rA, rB, n_boot, seed)
-    dl = paired_lead(rA, rB, n_boot, seed)
-    print("=" * 104)
-    print(f"A = {rA['method']}")
-    print(f"B = {rB['method']}        (gap={gap}, budget <= {budget} FP clusters, OOF leave-one-fall-out)")
-    print("-" * 104)
-    for tag, r in (('A', rA), ('B', rB)):
-        lead = np.array(r['leads'], float); mf = float(np.median(lead)) if len(lead) else float('nan')
-        print(f"  [{tag}] OOF-TPR={r['oof_tpr']:.3f} ({r['ncaught']}/{r['n']})  Wilson95% {_ci(r['wilson'])}   "
-              f"median lead={mf:.1f} fr ({mf * FRAME_DT:.2f} s, n={len(lead)})")
-    print("-" * 104)
-    sig1 = 'SIGNIFICANT' if _axis(dt['ci']) != 'tie' else 'n.s. (CI contains 0)'
-    print(f"  Metric 1  dTPR (A-B) = {dt['dtpr']:+.3f}   paired-bootstrap 95% CI {_ci(dt['ci'])}   {sig1}   [n={dt['n']} falls]")
-    pstr = f"Wilcoxon p={dl['p']:.3f}" if dl['p'] == dl['p'] else "Wilcoxon p=n/a"
-    note = "" if dl['n'] >= COMP_MIN_PAIRS else f"  (n<{COMP_MIN_PAIRS}: not counted in verdict; CI is the finding)"
-    print(f"  Metric 2  median dlead (A-B) = {dl['med']:+.1f} fr ({dl['med'] * FRAME_DT:+.2f} s)   "
-          f"paired-bootstrap 95% CI {_ci(dl['ci'], '.1f')} fr   {pstr}   [intersection n={dl['n']}]{note}")
-    tpr_axis = _axis(dt['ci'])
-    lead_axis = _axis(dl['ci']) if dl['n'] >= COMP_MIN_PAIRS else 'tie'
-    print(f"  VERDICT: {verdict(tpr_axis, lead_axis)}")
-    print("=" * 104)
-    return dict(A=rA['method'], B=rB['method'], dtpr=dt, dlead=dl, tpr_axis=tpr_axis, lead_axis=lead_axis)
 
-_npairs = sum(len(p) for _, p in COMPARE_PAIRS)
-print("OOF two-metric comparison toolkit ready (lofo_cached, paired_delta_tpr, paired_lead, verdict, compare_oof).")
-print(f"  operating point: budget B <= {COMP_BUDGET} FP clusters, gap={COMP_GAP}, seed={COMP_SEED}, n_boot={COMP_NBOOT}")
-print(f"  {len(COMPARE_METHODS)} methods (skip={sorted(COMPARE_SKIP) or 'none'}), {_npairs} comparison pairs.")
-print("  NOTE: the triple velocity_weight+accel_weight+clf_weight is ~25x bare velocity_weight; full roster")
-print("        ~ several minutes on Colab. Add heavy methods to COMPARE_SKIP to trim.")
+def flow_score_grid(metric, cells):
+    """Vectorized flow score over EVAL_THR_GRID from a cells dict of arrays (matches scalar flow_score).
+    F1 via P=TP/(TP+FP), R=TP/(TP+FN), F1=2PR/(P+R); BOTH 0/0 corners guarded to 0 (TP+FP==0 => P div0;
+    TP==0 => P+R==0). Equals fbeta(tp,fp,fn,1.0) wherever the scalar is defined."""
+    TP, FP, FN, TN = cells['TP'], cells['FP'], cells['FN'], cells['TN']
+    if metric == 'acc':
+        N = TP + FP + FN + TN
+        return np.where(N > 0, (TP + TN) / np.where(N > 0, N, 1), 0.0)
+    if metric == 'f1':
+        with np.errstate(invalid='ignore', divide='ignore'):
+            P = np.where((TP + FP) > 0, TP / (TP + FP), 0.0)
+            R = np.where((TP + FN) > 0, TP / (TP + FN), 0.0)
+            f1 = np.where((P + R) > 0, 2 * P * R / (P + R), 0.0)
+        return np.where((TP == 0) | ((TP + FP) == 0), 0.0, f1)
+    raise ValueError(f"unknown flow metric {metric!r}")
+
+
+def eval_confusion(fF, fB, F_subset, blk_subset, T):
+    """Scalar (TP, FP, FN, TN) at a single anomaly_thr T over a subset (the held-out fold). No
+    gt_predict_frames immunity: on DS2 the pre-impact on-ground plateau is shorter than CLF_GUARD, so a
+    normal block never contains an on-ground frame (asserted in Cell 33); and a det in a normal block is
+    correctly an FP under block-labeling (which deliberately replaces find_tpfpfn's cluster-FP) regardless."""
+    TP = sum(1 for F in F_subset if fF[int(F)] >= T)
+    FP = sum(1 for g in blk_subset if fB[g] >= T)
+    return TP, FP, len(F_subset) - TP, len(blk_subset) - FP
+
+
+# --- module-level caches so §30/§31 don't recompute the (expensive) sweeps ---
+EVAL_CACHE = {}        # (canonical_method, flow) -> eval_select_test result
+_EVAL_KNOB_CACHE = {}  # canonical_method -> [(cfg, total_scale, fF, fB)]  (flow-INDEPENDENT; the costly part)
+
+
+def _eval_per_knob(method):
+    """Per-knob precompute over ALL falls/blocks: scored = lofo_scores(cfg, calc_eval) (the expensive
+    detect_falls pass per knob), (fF, fB) = knob_flag_thr, total_scale = scale+scale_accel+scale_clf.
+    Cached by canonical_method because it is FLOW-INDEPENDENT -- so Flow A and Flow B share ONE sweep
+    (no 2x recompute of the ~1875-knob detect_falls passes for the triple)."""
+    cmeth = canonical_method(method)
+    if cmeth not in _EVAL_KNOB_CACHE:
+        per_knob = []
+        for cfg in lofo_knob_grid(method):
+            fF, fB = knob_flag_thr(lofo_scores(cfg, calc_eval))
+            total_scale = cfg.get('scale', 0.0) + cfg.get('scale_accel', 0.0) + cfg.get('scale_clf', 0.0)
+            per_knob.append((cfg, total_scale, fF, fB))
+        _EVAL_KNOB_CACHE[cmeth] = per_knob
+    return _EVAL_KNOB_CACHE[cmeth]
+
+
+def eval_select_test(method, flow):
+    """OOF select/test over the 10 shared StratifiedGroupKFold folds, for one method & one flow.
+    Precompute ONCE per knob: scored = lofo_scores(cfg, calc_eval) (fold/thr-independent); (fF, fB) via
+    knob_flag_thr; total_scale = scale + scale_accel + scale_clf (mirrors lofo_select). For each fold f:
+    select (knob, T) maximizing the flow score on the 9 TRAIN folds (vectorized grid sweep), key
+    (score, T, -total_scale) [max score; then larger thr (conservative); then smaller Sigma-scale (simpler)];
+    apply it to the held-out fold f via eval_confusion; accumulate. Pool all 10 held-out -> one OOF matrix.
+    Degenerate fold (0 train falls) is ruled out by Cell 33's falls/fold >= 1 assert. Returns dict with the
+    pooled cells + per-fold winners (each dict(cfg, anomaly_thr=round(T,1))). Cached by (canonical, flow)."""
+    cmeth = canonical_method(method)
+    key = (cmeth, flow)
+    if key in EVAL_CACHE:
+        return EVAL_CACHE[key]
+    per_knob = _eval_per_knob(method)        # flow-independent precompute, shared across both flows
+    TP = FP = FN = TN = 0
+    winners = []
+    for f in range(CLF_K):
+        train_F   = [F for F in allF        if fold_of_fall[int(F)]  != f]
+        train_blk = [g for g in normal_gids if fold_of_block[g]      != f]
+        test_F    = [F for F in allF        if fold_of_fall[int(F)]  == f]
+        test_blk  = [g for g in normal_gids if fold_of_block[g]      == f]
+        best_key, best_cfg, best_fF, best_fB, best_T = None, None, None, None, None
+        for cfg, total_scale, fF, fB in per_knob:
+            cells = cells_over_grid(fF, fB, train_F, train_blk)      # vectorized over EVAL_THR_GRID
+            sc = flow_score_grid(flow, cells)
+            # tie-break: max score, then larger thr, then smaller total_scale (negated).
+            bi = max(range(len(EVAL_THR_GRID)),
+                     key=lambda t: (float(sc[t]), float(EVAL_THR_GRID[t]), -total_scale))
+            cand_key = (float(sc[bi]), float(EVAL_THR_GRID[bi]), -total_scale)
+            if best_key is None or cand_key > best_key:
+                best_key, best_cfg, best_fF, best_fB, best_T = cand_key, cfg, fF, fB, float(EVAL_THR_GRID[bi])
+        tp, fp, fn, tn = eval_confusion(best_fF, best_fB, test_F, test_blk, best_T)   # apply to held-out fold
+        TP += tp; FP += fp; FN += fn; TN += tn
+        winners.append(dict(best_cfg, anomaly_thr=round(best_T, 1)))
+    res = dict(method=cmeth, flow=flow, TP=TP, FP=FP, FN=FN, TN=TN, winners=winners)
+    EVAL_CACHE[key] = res
+    return res
+
+
+print("[§29] confusion-matrix eval toolkit ready (knob_flag_thr, cells_over_grid, flow_score[_grid], "
+      "eval_confusion, eval_select_test). Cached by (canonical_method, flow) in EVAL_CACHE.")
+
+# ----------------------------------------------------------------------------
+
 
 # ----------------------------------------------------------------------------
 
 # Cell 38
-# ===== SECTION (§27): OOF single-method headline table — prereqs: §26 toolkit =====
-# Runs each roster method through LOFO ONCE (fills LOFO_CACHE) and prints the evaluation_protocol.md §7
-# reporting template. THESE ARE THE HONEST OUT-OF-FOLD HEADLINE NUMBERS (the in-sample all-50 TP/FP/FN in
-# cell 46 / the parked cells are diagnostics only). First run is several minutes (the triple dominates cost).
-print("=" * 104)
-print(f"OOF single-method headline  |  budget B <= {COMP_BUDGET} FP clusters, gap={COMP_GAP}, seed={COMP_SEED}")
-print("  knobs selected leave-one-fall-out; anomaly threshold CALIBRATED to B per fold (not swept); "
-      "Wilson = analytic CI of the OOF catch rate.")
-print("=" * 104)
-print(f"  {'method':<42s} {'OOF-TPR':>8s} {'caught':>8s}  {'Wilson 95% CI':>18s}  {'med lead (s)':>14s}")
-print("-" * 104)
-for m in COMPARE_METHODS:
-    if m in COMPARE_SKIP:
-        print(f"  {m:<42s}   [skipped — in COMPARE_SKIP]")
-        continue
-    h = method_headline(m, verbose=True)
-    print(f"  {h['method']:<42s} {h['oof_tpr']:>8.3f} {h['ncaught']:>4d}/{h['n']:<3d}  "
-          f"{_ci(h['wilson']):>18s}  {h['med_lead_s']:>8.2f} (n={h['n_lead']})")
-print("-" * 104)
-print("Honesty conditions (evaluation_protocol.md §7): budget B fixed in advance; all knobs out-of-fold;")
-print("threshold calibrated, not swept; RNG seed fixed. At ~50 falls the CI is wide — the CI is the finding.")
+# ===== SECTION (§30): method comparison table (two flows) — prereqs: §29 =====
+# Pools each method's 10 held-out folds into one OOF confusion matrix per flow, then prints a table.
+# HEADLINE columns: Flow-A's Accuracy and Flow-B's F1 (each selected by maximizing its OWN score per fold).
+# The off-diagonal "free diagnostic" (Flow-A's F1, Flow-B's Accuracy) is computable from the same pooled
+# matrices and shows how far the two selections diverge. Raw TP/FP/FN/TN per flow are printed for audit.
+# Standalone accel_weight / clf_weight ride raw-drop candidates (no velocity earliness) => NOT
+# apples-to-apples with the velocity_weight curves.
+print("=" * 116)
+print(f"§30  confusion-matrix method comparison  |  StratifiedGroupKFold({CLF_K}) OOF select/test, "
+      f"gap={EVAL_GAP}, causal-TP window [F-{EVAL_LB}, F-{EVAL_GAP}], block-FP (L={CLF_BLOCK_L})")
+print("  Flow A selects each fold's config by ACCURACY; Flow B by F1. Both pooled OOF (each group tested once).")
+print("=" * 116)
+hdr = (f"  {'method':<42s} {'A:Acc':>8s} {'A:F1':>8s}  {'B:Acc':>8s} {'B:F1':>8s}   "
+       f"{'A TP/FP/FN/TN':>20s}   {'B TP/FP/FN/TN':>20s}")
+print(hdr)
+print("-" * 116)
+for _m in EVAL_METHODS + [EVAL_BASELINE]:
+    rA = eval_select_test(_m, 'acc')
+    rB = eval_select_test(_m, 'f1')
+    accA = flow_score('acc', rA['TP'], rA['FP'], rA['FN'], rA['TN'])
+    f1A  = flow_score('f1',  rA['TP'], rA['FP'], rA['FN'], rA['TN'])
+    accB = flow_score('acc', rB['TP'], rB['FP'], rB['FN'], rB['TN'])
+    f1B  = flow_score('f1',  rB['TP'], rB['FP'], rB['FN'], rB['TN'])
+    cellsA = f"{rA['TP']}/{rA['FP']}/{rA['FN']}/{rA['TN']}"
+    cellsB = f"{rB['TP']}/{rB['FP']}/{rB['FN']}/{rB['TN']}"
+    print(f"  {rA['method']:<42s} {accA:>8.4f} {f1A:>8.3f}  {accB:>8.4f} {f1B:>8.3f}   "
+          f"{cellsA:>20s}   {cellsB:>20s}")
+print("-" * 116)
+print("How to read: Accuracy ~ const + (TP-FP)/N here (TN is a near-constant huge term), so the Accuracy")
+print("  column is a (TP-FP) PROXY compressed near 100% -- NOT a headline. F1 ignores TN => honest under the")
+print("  imbalance => THE HEADLINE scalar. Bold-equivalent columns are A:Acc and B:F1 (each flow's own score);")
+print("  A:F1 / B:Acc are the free off-diagonal diagnostic. AGREEMENT of the two rankings (A:Acc vs B:F1) =")
+print("  robust; disagreement = the method trades false alarms vs missed falls differently.")
+print("  CAVEAT: standalone accel_weight / clf_weight ride raw-drop candidates (no velocity earliness) =>")
+print("  not apples-to-apples with the velocity_weight rows.")
+
+# ----------------------------------------------------------------------------
+
 
 # ----------------------------------------------------------------------------
 
 # Cell 39
-# ===== SECTION (§28): OOF pairwise comparison (two co-primary metrics) — prereqs: §26 toolkit (+ §27 fills the cache) =====
-# Each pair asks "is A better than B?" with Metric 1 (paired dTPR CI) and Metric 2 (paired median dlead CI +
-# Wilcoxon). Verdict = dominance only if >= on BOTH within CIs, else trade-off / inconclusive (§6). Cheap
-# after §27 (all methods cached); a cold run fills the cache here.
-for _title, _pairs in COMPARE_PAIRS:
-    print("\n" + "#" * 104)
-    print(f"###  {_title}")
-    print("#" * 104)
-    for _mA, _mB in _pairs:
-        if _mA in COMPARE_SKIP or _mB in COMPARE_SKIP:
-            print(f"\n[skipped: {_mA}  vs  {_mB}  (method in COMPARE_SKIP)]")
-            continue
-        compare_oof(_mA, _mB)
+# ===== SECTION (§31): ROC overlay TPR-vs-FP-count (two flows, 7 curves) — prereqs: §29 =====
+# Two figures (Flow A, Flow B), each overlaying 7 curves: the 6 EVAL_METHODS + bare 'drop'. For each method:
+# freeze the non-threshold knobs to that flow's MODE shipped config (aggregate_mode over the per-fold
+# winners -- "decide-in-OOF, run-on-all", the shipping pattern already in the code), then sweep anomaly_thr
+# over EVAL_THR_GRID on ALL falls/blocks and plot x=FP-count (per-block false alarms), y=TPR. FP-count
+# (NOT FPR): FPR = FP/(FP+TN) with the huge constant TN compresses the whole curve near 0. A marker sits at
+# the operating point: the MODE knob's anomaly_thr re-selected on ALL samples by maximizing the flow score
+# (mirrors lofo_ship's re-calibrate-on-all, but with the flow-score objective instead of an FP budget).
+# HONESTY: the curve is the SHIPPED config's IN-SAMPLE operating curve (knobs decided with OOF guidance, but
+# the curve itself is on all data => mildly optimistic). The §30 OOF table is the headline; this ROC is for
+# shape / operating-point comparison across methods.
+_eval_roc_methods = EVAL_METHODS + [EVAL_BASELINE]
+_eval_cmap = plt.get_cmap('tab10')
+
+for _flow, _flow_lbl in (('acc', 'Accuracy'), ('f1', 'F1')):
+    plt.figure(figsize=(9, 6))
+    for _ci, _m in enumerate(_eval_roc_methods):
+        # MODE shipped knob-config for this method & flow (aggregate_mode returns (mode_knob, votes-Counter)).
+        _winners = eval_select_test(_m, _flow)['winners']
+        _mode_knob, _ = aggregate_mode(_winners)
+        # the MODE knob's flag-thresholds over ALL falls/blocks (recompute is negligible).
+        _fF, _fB = knob_flag_thr(lofo_scores(_mode_knob, calc_eval))
+        # sweep anomaly_thr on ALL samples: TPR(T) = #{F: fF[F]>=T}/nF, FPcount(T) = #{g: fB[g]>=T}.
+        _cells = cells_over_grid(_fF, _fB, list(allF), normal_gids)
+        _tpr = _cells['TP'] / nF
+        _fpc = _cells['FP']
+        _color = _eval_cmap(_ci % 10)
+        plt.plot(_fpc, _tpr, '-', color=_color, linewidth=1.8, label=canonical_method(_m))
+        # operating-point marker: re-select the MODE knob's thr on ALL samples by maximizing the flow score.
+        _sc = flow_score_grid(_flow, _cells)
+        _bi = max(range(len(EVAL_THR_GRID)),
+                  key=lambda t: (float(_sc[t]), float(EVAL_THR_GRID[t])))
+        plt.scatter([_fpc[_bi]], [_tpr[_bi]], color=_color, s=70, zorder=5,
+                    edgecolors='k', linewidths=0.6)
+    plt.xlabel('FP count (per-block false alarms)')
+    plt.ylabel('TPR')
+    plt.ylim(0.0, 1.05)
+    plt.title(f'§31 confusion-matrix ROC overlay — Flow {_flow_lbl} '
+              f'(MODE shipped config per method; markers = max-{_flow_lbl} operating point)')
+    plt.legend(loc='lower right', fontsize=8)
+    plt.grid(alpha=0.3)
+    plt.tight_layout()
+    plt.show()
+
+print("§31 ROC overlay: each curve = the flow's MODE shipped config swept over anomaly_thr on ALL data")
+print("  (in-sample operating curve, mildly optimistic). The §30 OOF table is the headline; this is for")
+print("  shape / operating-point comparison. Marker = the flow-score-optimal threshold on all samples.")
+
+# ----------------------------------------------------------------------------
+
 
 # ----------------------------------------------------------------------------
 
 # Cell 40
-# [PARKED — superseded by the §26–§28 OOF two-metric comparison cells; kept verbatim for reference. Uncomment to run.]
+# [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
+# # ===== SECTION (§26): OOF two-metric comparison toolkit — prereqs: SETUP + Comparison toolkit + clf classifier (§24) + the REFACTORED LOFO selector (run_lofo returns per_fall) =====
+# # Honest replacement for the parked in-sample F1/F2 comparison cells. Ranks the composable token methods
+# # with the two CO-PRIMARY metrics from evaluation_protocol.md, all at ONE operating point fixed in advance:
+# #   Metric 1  Sensitivity @ <=B false-alarm clusters -- OOF leave-one-fall-out catch rate (run_lofo),
+# #             single-method Wilson CI (_wilson), PAIRED-bootstrap dTPR CI for A/B (one resample of the
+# #             falls applied to BOTH; CI excludes 0 => significant).  [evaluation_protocol.md §4]
+# #   Metric 2  Earliness @ the matched operating point -- median lead, compared PAIRED on the intersection
+# #             of falls BOTH methods catch, via Wilcoxon signed-rank + paired-bootstrap median-dlead CI. [§5]
+# # Dominance only if A is >= B on BOTH axes within CIs; otherwise a trade-off is surfaced (§6). Every number
+# # is out-of-fold -- the in-sample TP/FP/FN in cell 46 / the parked cells are diagnostics only.
+# # Reuses run_lofo / _wilson / lead_time_for_fall / lofo_calibrate / canonical_method (LOFO selector cell).
+# from scipy.stats import wilcoxon
+#
+# # --- design choices FIXED IN ADVANCE (evaluation_protocol.md §0/§2.1); set here, never per comparison ---
+# COMP_GAP       = 2      # prediction_gap (frames) -- the shipped LOFO gap
+# COMP_BUDGET    = 3      # false-alarm budget B: <=3 FP clusters over DS2 (the caregiver-nuisance ceiling)
+# COMP_NBOOT     = 2000   # bootstrap replicates
+# COMP_SEED      = 0      # RNG seed so every CI reproduces exactly
+# COMP_MIN_PAIRS = 6      # min intersection size to trust a Wilcoxon p / count the lead axis in the verdict
+# FRAME_DT       = 0.1    # s per frame (10 fps): lead frames -> seconds
+#
+# # Distinct methods to characterize (each run through LOFO ONCE, cached). accel_gate token intentionally excluded.
+# COMPARE_METHODS = [
+#     'drop',
+#     'velocity_weight',
+#     'velocity_weight+accel_extrapolation',
+#     'velocity_weight+accel_weight',
+#     'velocity_weight+clf_weight',
+#     'velocity_weight+accel_weight+clf_weight',
+#     'accel_weight',
+#     'clf_weight',
+# ]
+# # Comparison pairs grouped by question. Each (A, B) asks "is A better than B?".
+# COMPARE_PAIRS = [
+#     ("Anchor + token marginals (vs velocity_weight)", [
+#         ('velocity_weight', 'drop'),
+#         ('velocity_weight+accel_weight', 'velocity_weight'),
+#         ('velocity_weight+clf_weight', 'velocity_weight'),
+#         ('velocity_weight+accel_extrapolation', 'velocity_weight'),
+#     ]),
+#     ("Standalone weights vs the raw-drop base", [
+#         ('accel_weight', 'drop'),
+#         ('clf_weight', 'drop'),
+#     ]),
+#     ("Stacking (the full triple)", [
+#         ('velocity_weight+accel_weight+clf_weight', 'velocity_weight+accel_weight'),
+#         ('velocity_weight+accel_weight+clf_weight', 'velocity_weight+clf_weight'),
+#         ('velocity_weight+accel_weight+clf_weight', 'velocity_weight'),
+#     ]),
+#     ("Cross-channel", [
+#         ('velocity_weight+accel_weight', 'velocity_weight+clf_weight'),
+#         ('velocity_weight+accel_extrapolation', 'velocity_weight+accel_weight'),
+#     ]),
+# ]
+# # Methods to skip on a slow session (drops the method AND any pair using it). The triple's grid is
+# # ~1875 knob-combos x 50 folds (~25x bare velocity_weight). e.g. {'velocity_weight+accel_weight+clf_weight'}.
+# COMPARE_SKIP = set()
+#
+# # ---------------------------------------------------------------------------------------------------------
+# # LOFO_CACHE + lofo_cached live in the LOFO selector cell (shared with the shipping cell so the heavy
+# # LOFO computes once). Do NOT re-init LOFO_CACHE here -- it would wipe the shipping cell's cached results.
+#
+# def _pct_ci(samples, lo=2.5, hi=97.5):
+#     return (float(np.percentile(samples, lo)), float(np.percentile(samples, hi)))
+#
+# def paired_delta_tpr(rA, rB, n_boot=COMP_NBOOT, seed=COMP_SEED):
+#     """Metric 1 (A/B): paired-bootstrap CI on dTPR = TPR_A - TPR_B over ALL falls (a miss is a real 0).
+#     One resample of the falls applied to BOTH methods per replicate (evaluation_protocol.md §4)."""
+#     assert (rA['gap'], rA['budget']) == (rB['gap'], rB['budget']), "compare at the SAME gap & budget"
+#     assert set(rA['per_fall']) == set(rB['per_fall']), "dTPR needs both methods scored on the same fall set"
+#     keys = sorted(rA['per_fall'])
+#     cA = np.array([1.0 if rA['per_fall'][k]['caught'] else 0.0 for k in keys])
+#     cB = np.array([1.0 if rB['per_fall'][k]['caught'] else 0.0 for k in keys])
+#     n = len(keys)
+#     rng = np.random.default_rng(seed)
+#     boot = np.empty(n_boot)
+#     for b in range(n_boot):
+#         idx = rng.integers(0, n, n)                 # ONE resample -> both methods
+#         boot[b] = cA[idx].mean() - cB[idx].mean()
+#     return dict(dtpr=float(cA.mean() - cB.mean()), ci=_pct_ci(boot), n=n)
+#
+# def paired_lead(rA, rB, n_boot=COMP_NBOOT, seed=COMP_SEED, min_pairs=COMP_MIN_PAIRS):
+#     """Metric 2 (A/B): on the intersection of falls BOTH catch (finite leads), d = lead_A - lead_B (frames;
+#     +ve => A earlier). Wilcoxon signed-rank p + paired-bootstrap CI on the median d (evaluation_protocol.md §5)."""
+#     pf_a, pf_b = rA['per_fall'], rB['per_fall']
+#     keys = sorted(k for k in pf_a
+#                   if pf_a[k]['caught'] and pf_b[k]['caught']
+#                   and np.isfinite(pf_a[k]['lead']) and np.isfinite(pf_b[k]['lead']))
+#     d = np.array([pf_a[k]['lead'] - pf_b[k]['lead'] for k in keys], dtype=float)
+#     n = len(d)
+#     if n == 0:
+#         return dict(med=float('nan'), ci=(float('nan'), float('nan')), p=float('nan'), n=0)
+#     med = float(np.median(d))
+#     if n < min_pairs:                       # too few pairs for a meaningful p; the CI is the finding
+#         p = float('nan')
+#     elif np.allclose(d, 0.0):               # no difference -> Wilcoxon undefined
+#         p = 1.0
+#     else:
+#         try:
+#             p = float(wilcoxon(d, zero_method='wilcox', alternative='two-sided').pvalue)
+#         except ValueError:
+#             p = float('nan')
+#     if n < 2:                               # single pair -> no interval
+#         return dict(med=med, ci=(float('nan'), float('nan')), p=p, n=n)
+#     rng = np.random.default_rng(seed)
+#     boot = np.empty(n_boot)
+#     for b in range(n_boot):
+#         idx = rng.integers(0, n, n)
+#         boot[b] = np.median(d[idx])
+#     return dict(med=med, ci=_pct_ci(boot), p=p, n=n)
+#
+# def _axis(ci):
+#     """CI sign vs 0: 'A' if strictly >0, 'B' if strictly <0, else 'tie' (contains 0 or nan)."""
+#     lo, hi = ci
+#     if lo != lo or hi != hi:
+#         return 'tie'
+#     if lo > 0: return 'A'
+#     if hi < 0: return 'B'
+#     return 'tie'
+#
+# def verdict(tpr_axis, lead_axis):
+#     """3x3 dominance table (delta = A - B). A dominates iff it wins >=1 axis and is not the loser on the
+#     other; opposite wins => trade-off; both tie => inconclusive (evaluation_protocol.md §6)."""
+#     pair = (tpr_axis, lead_axis)
+#     if pair in {('A', 'A'), ('A', 'tie'), ('tie', 'A')}: return "A dominates (>= on both axes within CIs)"
+#     if pair in {('B', 'B'), ('B', 'tie'), ('tie', 'B')}: return "B dominates (>= on both axes within CIs)"
+#     if pair in {('A', 'B'), ('B', 'A')}:                 return "TRADE-OFF (one more sensitive, the other earlier)"
+#     return "inconclusive (CIs contain 0 on both axes)"
+#
+# def _ci(ci, fmt='.3f'):
+#     return f"[{ci[0]:{fmt}}, {ci[1]:{fmt}}]"
+#
+# def method_headline(method, gap=COMP_GAP, budget=COMP_BUDGET, verbose=True):
+#     """Single-method Metric-1 headline + median lead (OOF only)."""
+#     r = lofo_cached(method, gap, budget, verbose=verbose)
+#     leads = np.array(r['leads'], dtype=float)
+#     mf = float(np.median(leads)) if len(leads) else float('nan')
+#     return dict(method=r['method'], oof_tpr=r['oof_tpr'], ncaught=r['ncaught'], n=r['n'],
+#                 wilson=r['wilson'], med_lead_f=mf, med_lead_s=mf * FRAME_DT, n_lead=len(leads))
+#
+# def compare_oof(mA, mB, gap=COMP_GAP, budget=COMP_BUDGET, n_boot=COMP_NBOOT, seed=COMP_SEED):
+#     """Print the two-metric A/B block (evaluation_protocol.md §6/§7) and return the numbers.
+#     A = first method, B = second; +dTPR => A more sensitive, +dlead => A fires earlier."""
+#     rA = lofo_cached(mA, gap, budget)
+#     rB = lofo_cached(mB, gap, budget)
+#     dt = paired_delta_tpr(rA, rB, n_boot, seed)
+#     dl = paired_lead(rA, rB, n_boot, seed)
+#     print("=" * 104)
+#     print(f"A = {rA['method']}")
+#     print(f"B = {rB['method']}        (gap={gap}, budget <= {budget} FP clusters, OOF leave-one-fall-out)")
+#     print("-" * 104)
+#     for tag, r in (('A', rA), ('B', rB)):
+#         lead = np.array(r['leads'], float); mf = float(np.median(lead)) if len(lead) else float('nan')
+#         print(f"  [{tag}] OOF-TPR={r['oof_tpr']:.3f} ({r['ncaught']}/{r['n']})  Wilson95% {_ci(r['wilson'])}   "
+#               f"median lead={mf:.1f} fr ({mf * FRAME_DT:.2f} s, n={len(lead)})")
+#     print("-" * 104)
+#     sig1 = 'SIGNIFICANT' if _axis(dt['ci']) != 'tie' else 'n.s. (CI contains 0)'
+#     print(f"  Metric 1  dTPR (A-B) = {dt['dtpr']:+.3f}   paired-bootstrap 95% CI {_ci(dt['ci'])}   {sig1}   [n={dt['n']} falls]")
+#     pstr = f"Wilcoxon p={dl['p']:.3f}" if dl['p'] == dl['p'] else "Wilcoxon p=n/a"
+#     note = "" if dl['n'] >= COMP_MIN_PAIRS else f"  (n<{COMP_MIN_PAIRS}: not counted in verdict; CI is the finding)"
+#     print(f"  Metric 2  median dlead (A-B) = {dl['med']:+.1f} fr ({dl['med'] * FRAME_DT:+.2f} s)   "
+#           f"paired-bootstrap 95% CI {_ci(dl['ci'], '.1f')} fr   {pstr}   [intersection n={dl['n']}]{note}")
+#     tpr_axis = _axis(dt['ci'])
+#     lead_axis = _axis(dl['ci']) if dl['n'] >= COMP_MIN_PAIRS else 'tie'
+#     print(f"  VERDICT: {verdict(tpr_axis, lead_axis)}")
+#     print("=" * 104)
+#     return dict(A=rA['method'], B=rB['method'], dtpr=dt, dlead=dl, tpr_axis=tpr_axis, lead_axis=lead_axis)
+#
+# _npairs = sum(len(p) for _, p in COMPARE_PAIRS)
+# print("OOF two-metric comparison toolkit ready (lofo_cached, paired_delta_tpr, paired_lead, verdict, compare_oof).")
+# print(f"  operating point: budget B <= {COMP_BUDGET} FP clusters, gap={COMP_GAP}, seed={COMP_SEED}, n_boot={COMP_NBOOT}")
+# print(f"  {len(COMPARE_METHODS)} methods (skip={sorted(COMPARE_SKIP) or 'none'}), {_npairs} comparison pairs.")
+# print("  NOTE: the triple velocity_weight+accel_weight+clf_weight is ~25x bare velocity_weight; full roster")
+# print("        ~ several minutes on Colab. Add heavy methods to COMPARE_SKIP to trim.")
+
+
+# ----------------------------------------------------------------------------
+
+# Cell 41
+# [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
+# # ===== SECTION (§27): OOF single-method headline table — prereqs: §26 toolkit =====
+# # Runs each roster method through LOFO ONCE (fills LOFO_CACHE) and prints the evaluation_protocol.md §7
+# # reporting template. THESE ARE THE HONEST OUT-OF-FOLD HEADLINE NUMBERS (the in-sample all-50 TP/FP/FN in
+# # cell 46 / the parked cells are diagnostics only). First run is several minutes (the triple dominates cost).
+# print("=" * 104)
+# print(f"OOF single-method headline  |  budget B <= {COMP_BUDGET} FP clusters, gap={COMP_GAP}, seed={COMP_SEED}")
+# print("  knobs selected leave-one-fall-out; anomaly threshold CALIBRATED to B per fold (not swept); "
+#       "Wilson = analytic CI of the OOF catch rate.")
+# print("=" * 104)
+# print(f"  {'method':<42s} {'OOF-TPR':>8s} {'caught':>8s}  {'Wilson 95% CI':>18s}  {'med lead (s)':>14s}")
+# print("-" * 104)
+# for m in COMPARE_METHODS:
+#     if m in COMPARE_SKIP:
+#         print(f"  {m:<42s}   [skipped — in COMPARE_SKIP]")
+#         continue
+#     h = method_headline(m, verbose=True)
+#     print(f"  {h['method']:<42s} {h['oof_tpr']:>8.3f} {h['ncaught']:>4d}/{h['n']:<3d}  "
+#           f"{_ci(h['wilson']):>18s}  {h['med_lead_s']:>8.2f} (n={h['n_lead']})")
+# print("-" * 104)
+# print("Honesty conditions (evaluation_protocol.md §7): budget B fixed in advance; all knobs out-of-fold;")
+# print("threshold calibrated, not swept; RNG seed fixed. At ~50 falls the CI is wide — the CI is the finding.")
+
+
+# ----------------------------------------------------------------------------
+
+# Cell 42
+# [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
+# # ===== SECTION (§28): OOF pairwise comparison (two co-primary metrics) — prereqs: §26 toolkit (+ §27 fills the cache) =====
+# # Each pair asks "is A better than B?" with Metric 1 (paired dTPR CI) and Metric 2 (paired median dlead CI +
+# # Wilcoxon). Verdict = dominance only if >= on BOTH within CIs, else trade-off / inconclusive (§6). Cheap
+# # after §27 (all methods cached); a cold run fills the cache here.
+# for _title, _pairs in COMPARE_PAIRS:
+#     print("\n" + "#" * 104)
+#     print(f"###  {_title}")
+#     print("#" * 104)
+#     for _mA, _mB in _pairs:
+#         if _mA in COMPARE_SKIP or _mB in COMPARE_SKIP:
+#             print(f"\n[skipped: {_mA}  vs  {_mB}  (method in COMPARE_SKIP)]")
+#             continue
+#         compare_oof(_mA, _mB)
+
+
+# ----------------------------------------------------------------------------
+
+# Cell 43
+# [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: drop <-> velocity (TP/FN) — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # # Self-contained: selects (and caches) the methods it needs via ensure_selected; depends on no other section.
 # config_results_dv = {}
@@ -3649,8 +4025,8 @@ for _title, _pairs in COMPARE_PAIRS:
 
 # ----------------------------------------------------------------------------
 
-# Cell 41
-# [PARKED — superseded by the §26–§28 OOF two-metric comparison cells; kept verbatim for reference. Uncomment to run.]
+# Cell 44
+# [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: drop <-> velocity (FP) — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # # Self-contained: re-derives the comparison via ensure_selected (does not depend on the TP/FN cell).
 # for gap in GAPS:
@@ -3663,8 +4039,8 @@ for _title, _pairs in COMPARE_PAIRS:
 
 # ----------------------------------------------------------------------------
 
-# Cell 42
-# [PARKED — superseded by the §26–§28 OOF two-metric comparison cells; kept verbatim for reference. Uncomment to run.]
+# Cell 45
+# [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: accel quadratic-Az vs numeric-Az — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # # numeric_acceleration is declared HERE (local); the quadratic centroidAz_history comes from SETUP (cell 8).
 # def numeric_acceleration(velocity_history, win=10):
@@ -3722,8 +4098,8 @@ for _title, _pairs in COMPARE_PAIRS:
 
 # ----------------------------------------------------------------------------
 
-# Cell 43
-# [PARKED — superseded by the §26–§28 OOF two-metric comparison cells; kept verbatim for reference. Uncomment to run.]
+# Cell 46
+# [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: accel ROC sweep (drop / weighted-velocity / accel) — prereqs: SETUP (cells 1-10) =====
 # # --- Cell 34 (B): accel ROC sweep (anomaly-threshold sweep, gap in [2,3,4], HVRAE) ---
 # MVP = dict(weight_scale=3.5, weight_power=1.0)  # fixed weighted-velocity baseline
@@ -3785,8 +4161,8 @@ for _title, _pairs in COMPARE_PAIRS:
 
 # ----------------------------------------------------------------------------
 
-# Cell 44
-# [PARKED — superseded by the §26–§28 OOF two-metric comparison cells; kept verbatim for reference. Uncomment to run.]
+# Cell 47
+# [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: classifier (accel-only / mvp-only / both / neither) — prereqs: SETUP + Toolkit (31a) =====
 # for gap in GAPS:
 #     velo = ensure_selected('velocity_weight', gap)
@@ -3837,8 +4213,8 @@ for _title, _pairs in COMPARE_PAIRS:
 
 # ----------------------------------------------------------------------------
 
-# Cell 45
-# [PARKED — superseded by the §26–§28 OOF two-metric comparison cells; kept verbatim for reference. Uncomment to run.]
+# Cell 48
+# [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: MVP (velocity) vs Accel demo — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # # Plots both methods' effective anomaly thresholds, predicted heights (1st-order velocity, 2nd-order
 # # accel), pattern-window lines, and the acceleration trace. Thresholds/heights are illustrative.
@@ -3878,8 +4254,8 @@ for _title, _pairs in COMPARE_PAIRS:
 
 # ----------------------------------------------------------------------------
 
-# Cell 46
-# [PARKED — superseded by the §26–§28 OOF two-metric comparison cells; kept verbatim for reference. Uncomment to run.]
+# Cell 49
+# [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: accel <-> velocity (TP/FN) — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # config_results_av = {}
 # for gap in GAPS:
@@ -3892,8 +4268,8 @@ for _title, _pairs in COMPARE_PAIRS:
 
 # ----------------------------------------------------------------------------
 
-# Cell 47
-# [PARKED — superseded by the §26–§28 OOF two-metric comparison cells; kept verbatim for reference. Uncomment to run.]
+# Cell 50
+# [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: accel <-> velocity (FP) — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # # Self-contained: re-derives the comparison via ensure_selected (does not depend on the TP/FN cell).
 # for gap in GAPS:
@@ -3906,8 +4282,8 @@ for _title, _pairs in COMPARE_PAIRS:
 
 # ----------------------------------------------------------------------------
 
-# Cell 48
-# [PARKED — superseded by the §26–§28 OOF two-metric comparison cells; kept verbatim for reference. Uncomment to run.]
+# Cell 51
+# [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: accel_weight_thr <-> velocity — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # # accel_weight_thr = velocity detection + a weighted-anomaly threshold = PRODUCT of velocity's drop-ratio
 # # weight and an acceleration-severity weight (1 + scale_accel*sev_az), sev_az from min(Az) over the
@@ -3944,8 +4320,8 @@ for _title, _pairs in COMPARE_PAIRS:
 
 # ----------------------------------------------------------------------------
 
-# Cell 49
-# [PARKED — superseded by the §26–§28 OOF two-metric comparison cells; kept verbatim for reference. Uncomment to run.]
+# Cell 52
+# [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: clf_weight <-> velocity_weight (eval + lead-time) — prereqs: SETUP + Toolkit (31a) + clf_weight classifier cell =====
 # # velocity_weight+clf_weight = velocity detection + effective-anomaly threshold = PRODUCT of velocity's
 # # drop-ratio weight and a clf onset-probability weight (1 + scale_clf*clf_score). Velocity

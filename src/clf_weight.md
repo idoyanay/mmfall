@@ -63,14 +63,30 @@ A tiny, regularized **logistic regression**, trained and evaluated **leakage-fre
   `0` on **clean DS2-normal** (far from any fall and not on-ground); the ambiguous band is excluded from
   training. Negatives are **DS2-normal only** (domain-matched) — using DS0 negatives would let the model
   separate DS0-vs-DS2 recording cues instead of fall-vs-normal.
-- **Groups:** every index belongs to exactly one group — connected fall-regions (each `[F−guard, on-ground-end+guard]`,
-  overlapping ones merged) and the normal stretches between them. This is what makes the split leakage-safe:
-  stride-1 windows overlap 9/10 frames, so a fall's near-duplicate patterns must stay in one fold.
-- **OOF GroupKFold(5):** per fold, fit `StandardScaler` + elastic-net `LogisticRegression`
-  (`l1_ratio=0.5, C=1.0, class_weight='balanced', solver='saga'`) on the training falls' labeled frames,
-  then `predict_proba` for **all** held-out-group indices. Stitching the folds gives a `clf_score_history`
-  in which every value comes from a model that never saw that fall. (For deployment you would refit on all
-  labeled data; OOF is for honest evaluation.)
+- **Groups:** every index belongs to exactly one group. **Fall regions are atomic** — each connected
+  fall-region (`[F−guard, on-ground-end+guard]`, overlapping ones merged) is one group. **Normal stretches
+  between falls are tiled into fixed `L=50`-pattern blocks** (`CLF_BLOCK_L=50`; a trailing block shorter
+  than `CLF_BLOCK_MIN=25` merges into the previous block when the stretch already has ≥ 2 blocks), each block
+  its own group. Atomic fall groups are what make the split leakage-safe: stride-1 windows overlap 9/10
+  frames, so a fall's near-duplicate patterns must stay in one fold; the `L=50` blocks give many similarly
+  sized normal groups so the folds balance.
+- **Shared OOF `StratifiedGroupKFold(10)`:** one partition (`CLF_K=10`, `shuffle=False`) is built **once**
+  in Cell 33 (`CLF_FOLDS`/`fold_of`) and **reused by the confusion-matrix eval** (which never re-splits).
+  It is stratified on per-pattern fall-region membership (`_isfall`) — groups are class-homogeneous (fall
+  groups all-1, normal blocks all-0), so it balances label-1 **pattern** mass across folds; an even
+  fall-**event** count per fold (~5/fold) is an *emergent* consequence of the fall groups being similarly
+  sized, not a direct objective. Each group stays whole-in-fold (so the leakage guarantee is unchanged from
+  plain `GroupKFold`). Per fold, a **train-side radius-9 purge** (`CLF_PURGE_RADIUS=9`) drops only
+  normal-train patterns within 9 of any normal-test pattern — killing the residual normal↔normal
+  9-frame-overlap leak while leaving positives (in fall groups) untouched and preserving coverage (every
+  pattern scored once). The fall↔normal seam needs no purging by the invariant
+  `CLF_GUARD ≥ CLF_LOWER_BOUND + 9` (20 ≥ 19): the guard pushes the previous normal block ≥ 10 patterns
+  before the first labeled positive, so no surviving cross-class pair shares a frame. Per fold, fit
+  `StandardScaler` + elastic-net `LogisticRegression` (`l1_ratio=0.5, C=1.0, class_weight='balanced',
+  solver='saga'`) on the (already-purged) training falls' labeled frames, then `predict_proba` for **all**
+  held-out-group indices. Stitching the folds gives a `clf_score_history` in which every value comes from a
+  model that never saw that fall. (For deployment you would refit on all labeled data; OOF is for honest
+  evaluation.)
 - **Prints:** OOF AUC (pre vs vigorous-normal, and vs all-normal), the **train-vs-OOF AUC gap** (overfit
   check — large gap ⇒ over-regularize/drop features), and the standardized coefficients (interpretable;
   a null result is diagnostic).
@@ -113,4 +129,4 @@ configs, TP/FN and FP disagreement plots), **plus** the earliness evidence:
 | `clf_score_history` | per-frame onset probability ∈ [0,1] | required for `clf_weight` |
 | `clf_scale` | strength of the clf threshold-weight factor | `0.0` (off ⇒ nested ablation) |
 | `clf_power` | exponent on `clf_score` in the factor | `1.0` |
-| `CLF_LOWER_BOUND` / `CLF_GUARD` / `CLF_K` | onset-window / group guard band / OOF folds | `5` / `20` / `5` |
+| `CLF_LOWER_BOUND` / `CLF_GUARD` / `CLF_K` | onset-window / group guard band / OOF folds | `10` / `20` / `10` |
