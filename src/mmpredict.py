@@ -3956,6 +3956,191 @@ print(f"  headline; policy='none' ~= the prior §31.")
 # ----------------------------------------------------------------------------
 
 # Cell 40
+# ===== SECTION (§32): fixed-threshold Accuracy comparison table (four parsimony policies) — prereqs: §29, §30 =====
+# A variant of §30 with a SINGLE flow (Accuracy) and BOTH thresholds PINNED instead of swept:
+#   * anomaly_thr  = 0.6 for EVERY method (no EVAL_THR_GRID sweep -- scored at the single T=0.6).
+#   * centroidZ_thr = 0.5 for methods that INCLUDE velocity_weight, 0.4 for those that DON'T.
+# Only the WEIGHT knobs (velocity scale/power, scale_accel, scale_clf) are still selected per fold by TRAIN
+# Accuracy via the shared StratifiedGroupKFold(10) OOF (decide on 9 train folds, apply to held-out, pool).
+# Adds clf_weight+accel_weight to the §30 set. REUSES §29's cached per-knob (fF,fB) filtered to the pinned
+# centroidZ_thr (so the 6 EVAL_METHODS cost nothing extra; only clf_weight+accel_weight runs a fresh detector
+# grid) and §29's eval_confusion at T=0.6. Prints ONE table per parsimony policy with ONLY the Accuracy column
+# + A TP/FP/FN/TN, plus the Accuracy-axis monotonicity check. Winners cached in EVAL_FIXED_CACHE for the §33 ROC.
+
+EVAL_FIXED_METHODS = EVAL_METHODS + ['clf_weight+accel_weight']   # §30 set + the new combo (drop added below)
+_FIXED_ALL_METHODS = EVAL_FIXED_METHODS + [EVAL_BASELINE]
+_FIXED_METHOD_ID   = {canonical_method(m): i for i, m in enumerate(_FIXED_ALL_METHODS)}   # stable tol_1se RNG id
+_FIXED_OP_IDX      = int(np.argmin(np.abs(EVAL_THR_GRID - 0.6)))  # grid index of the 0.6 operating threshold
+EVAL_FIXED_THR     = float(EVAL_THR_GRID[_FIXED_OP_IDX])          # pin anomaly_thr to the GRID value (==0.6) so §33 matches
+_FIXED_THR1        = np.array([EVAL_FIXED_THR])                   # 1-element grid for vectorized train scoring
+EVAL_FIXED_CACHE   = {}    # (canonical_method, policy) -> select/test result (consumed by §33)
+_FIXED_ACC_CACHE   = {}    # canonical_method -> (per_knob_filtered, acc[fold][knob])  (policy-INDEPENDENT)
+
+
+def _fixed_cz(method):
+    """Pinned centroidZ_thr: 0.5 if velocity_weight is active, else 0.4."""
+    return 0.5 if 'velocity_weight' in parse_method(method) else 0.4
+
+
+def _fixed_per_knob_acc(method):
+    """Filter §29's cached per-knob (fF,fB) to the pinned centroidZ_thr, then precompute per-fold per-knob TRAIN
+    Accuracy at the fixed threshold. Policy-INDEPENDENT -> cached so the four policies share it. Reuses
+    _eval_per_knob (the only costly detector pass; already cached for the 6 EVAL_METHODS by §30)."""
+    cmeth = canonical_method(method)
+    if cmeth in _FIXED_ACC_CACHE:
+        return _FIXED_ACC_CACHE[cmeth]
+    cz = _fixed_cz(method)
+    per_knob = [t for t in _eval_per_knob(method) if abs(t[0]['centroidZ_thr'] - cz) < 1e-9]   # pin centroidZ_thr
+    assert per_knob, f"no knob with centroidZ_thr={cz} for {cmeth}"
+    acc = [[float(flow_score_grid('acc', cells_over_grid(fF, fB, EVAL_FOLDS[f][0], EVAL_FOLDS[f][1], _FIXED_THR1))[0])
+            for (_c, _a, fF, fB) in per_knob] for f in range(CLF_K)]
+    _FIXED_ACC_CACHE[cmeth] = (per_knob, acc)
+    return per_knob, acc
+
+
+def eval_select_test_fixed(method, policy='none'):
+    """§30-style OOF select/test for ONE method with centroidZ_thr pinned (0.4/0.5 by velocity_weight) and
+    anomaly_thr pinned to EVAL_FIXED_THR. Only the weight knobs are selected, by TRAIN Accuracy at the fixed
+    threshold, per fold; the winner is applied to the held-out fold at the SAME fixed threshold; the 10 held-out
+    folds pool into one OOF confusion matrix. Selection key = (Accuracy, parsimony) -- the threshold is constant
+    so §30's conservative-T tie-break is inert. Cached by (canonical_method, policy)."""
+    cmeth = canonical_method(method)
+    key = (cmeth, policy)
+    if key in EVAL_FIXED_CACHE:
+        return EVAL_FIXED_CACHE[key]
+    per_knob, acc = _fixed_per_knob_acc(method)
+    nk = len(per_knob)
+    pflavor = 'n_active' if policy == 'tol_1se' else policy
+    ptups = None if policy == 'none' else [_parsimony_tuple(pflavor, per_knob[k][1]) for k in range(nk)]
+    TP = FP = FN = TN = 0
+    winners = []
+    for f in range(CLF_K):
+        trF, trB, teF, teB = EVAL_FOLDS[f]
+        row = acc[f]
+        if policy == 'none':
+            widx = max(range(nk), key=lambda k: row[k])                       # max acc; ties -> first (grid order)
+        elif policy in ('n_active', 'total_scale'):
+            widx = max(range(nk), key=lambda k: (row[k], tuple(-x for x in ptups[k])))   # acc, then simplest
+        else:                                                                 # tol_1se: simplest within 1 boot SE
+            best  = max(row)
+            b_idx = max(range(nk), key=lambda k: row[k])
+            rng   = np.random.default_rng([EVAL_SEED, _FIXED_METHOD_ID[cmeth], f])
+            se    = _boot_se(per_knob[b_idx][2], per_knob[b_idx][3], trF, trB, EVAL_FIXED_THR, 'acc', rng)
+            elig  = [k for k in range(nk) if row[k] >= best - se]
+            widx  = min(elig, key=lambda k: ptups[k])                         # simplest eligible
+        cfg, _axes, fF, fB = per_knob[widx]
+        tp, fp, fn, tn = eval_confusion(fF, fB, teF, teB, EVAL_FIXED_THR)      # apply to held-out at fixed thr
+        TP += tp; FP += fp; FN += fn; TN += tn
+        winners.append(dict(_canon_inert(cfg), anomaly_thr=EVAL_FIXED_THR))
+    res = dict(method=cmeth, flow='acc', policy=policy, TP=TP, FP=FP, FN=FN, TN=TN, winners=winners)
+    EVAL_FIXED_CACHE[key] = res
+    return res
+
+
+# nested pairs for the Accuracy-axis monotonicity check (both contain velocity_weight; the non-velocity
+# standalones -- accel_weight / clf_weight / clf_weight+accel_weight / drop -- ride raw-drop candidates, are
+# NOT nested under velocity, and are excluded).
+_fixed_toks   = {m: parse_method(m) for m in _FIXED_ALL_METHODS}
+_fixed_nested = [(a, b) for a in _FIXED_ALL_METHODS for b in _FIXED_ALL_METHODS
+                 if a != b and 'velocity_weight' in _fixed_toks[a] and _fixed_toks[a] < _fixed_toks[b]]
+
+for _policy in EVAL_PARSIMONY:
+    print("=" * 96)
+    print(f"§32  fixed-threshold ACCURACY comparison  |  policy='{_policy}'  |  StratifiedGroupKFold({CLF_K}) OOF, "
+          f"anomaly_thr={EVAL_FIXED_THR:g}, centroidZ_thr=0.5(vel)/0.4(non-vel)")
+    print(f"  causal-TP [F-{EVAL_LB},F-{EVAL_GAP}], block-FP (L={CLF_BLOCK_L}); only weight knobs selected (by train Accuracy).")
+    print("=" * 96)
+    print(f"  {'method':<40s} {'A:Acc':>7s}   {'A TP/FP/FN/TN':>18s}")
+    print("-" * 96)
+    _accs = {}
+    for _m in _FIXED_ALL_METHODS:
+        r = eval_select_test_fixed(_m, _policy)
+        a = flow_score('acc', r['TP'], r['FP'], r['FN'], r['TN'])
+        _accs[canonical_method(_m)] = a
+        _cells = f"{r['TP']}/{r['FP']}/{r['FN']}/{r['TN']}"
+        print(f"  {r['method']:<40s} {a:>7.4f}   {_cells:>18s}")
+    print("-" * 96)
+    _viol = []
+    for _sub, _sup in _fixed_nested:
+        dA = _accs[canonical_method(_sup)] - _accs[canonical_method(_sub)]
+        if dA < -1e-9:
+            _viol.append(f"    {canonical_method(_sup)}  <  {canonical_method(_sub)}:  dAcc={dA:+.4f}")
+    if _viol:
+        print(f"  MONOTONICITY VIOLATIONS (super < nested sub, Accuracy; policy='{_policy}'):")
+        for _v in _viol: print(_v)
+    else:
+        print(f"  monotonicity OK: every nested super-method >= its sub-methods on Accuracy (policy='{_policy}').")
+    print()
+
+print("How to read: A:Acc = OOF pooled Accuracy at the PINNED operating point (anomaly_thr=0.6; centroidZ_thr =")
+print("  0.5 for velocity_weight methods, 0.4 otherwise); only the weight knobs are OOF-selected (by train")
+print("  Accuracy). Accuracy ~ const+(TP-FP)/N (huge constant TN) so it is compressed near 100% -- read the")
+print("  TP/FP/FN/TN cells alongside it. clf_weight+accel_weight is NEW vs §30. Winners are cached in")
+print("  EVAL_FIXED_CACHE and consumed by the §33 ROC. (Contrast §30, which SWEEPS both thresholds.)")
+
+# ----------------------------------------------------------------------------
+
+
+# ----------------------------------------------------------------------------
+
+# Cell 41
+# ===== SECTION (§33): fixed-threshold ROC overlay (four policies, Accuracy flow) — prereqs: §31, §32 =====
+# The §31 ROC for §32's pinned-operating-point regime: ONE figure per parsimony policy (4 total; Accuracy flow
+# only), each overlaying 8 curves (the 6 EVAL_METHODS + clf_weight+accel_weight + bare drop). For each method the
+# non-threshold knobs are frozen to §32's MODE shipped config (aggregate_mode over the per-fold winners -- the
+# pinned centroidZ_thr 0.5/0.4 + the OOF-selected weight knobs), then anomaly_thr is swept over EVAL_THR_GRID on
+# ALL falls/blocks (x = FP-count, y = TPR; x capped at FP<=_FPMAX). UNLIKE §31 the operating-point MARKER is the
+# PINNED anomaly_thr=EVAL_FIXED_THR (=0.6), not the score-maximizing threshold. Reuses §31's _pauc/_fmt_knob/
+# _FPMAX/_eval_cmap and §29's knob_flag_thr/cells_over_grid; configs are PRINTED above each figure as in §31.
+# Data (per-method winners) is taken from §32's EVAL_FIXED_CACHE via eval_select_test_fixed.
+_fixed_roc_methods = _FIXED_ALL_METHODS
+
+for _policy in EVAL_PARSIMONY:
+    plt.figure(figsize=(9, 6))
+    _cfg_lines = []
+    for _ci, _m in enumerate(_fixed_roc_methods):
+        _winners = eval_select_test_fixed(_m, _policy)['winners']
+        _mode_knob, _ = aggregate_mode(_winners)                  # MODE shipped config (pinned cz + weight knobs)
+        _fF, _fB = knob_flag_thr(lofo_scores(_mode_knob, calc_eval))     # over ALL falls/blocks
+        _cells = cells_over_grid(_fF, _fB, list(allF), normal_gids)
+        _tpr = _cells['TP'] / nF
+        _fpc = _cells['FP']
+        _color = _eval_cmap(_ci % 10)
+        _au = _pauc(_fpc, _tpr)
+        plt.plot(_fpc, _tpr, '-', color=_color, linewidth=1.8,
+                 label=f"{canonical_method(_m)}  (pAUC15={_au:.3f})")
+        plt.scatter([_fpc[_FIXED_OP_IDX]], [_tpr[_FIXED_OP_IDX]], color=_color, s=70, zorder=5,
+                    edgecolors='k', linewidths=0.6)               # operating point = PINNED anomaly_thr (not maximized)
+        _cfg_lines.append(f"    {canonical_method(_m):<40s} {_fmt_knob(_mode_knob):<52s} "
+                          f"| op_thr={EVAL_THR_GRID[_FIXED_OP_IDX]:>4.1f}  "
+                          f"op=({int(_fpc[_FIXED_OP_IDX])}FP,{_tpr[_FIXED_OP_IDX]:.2f}TPR)  pAUC15={_au:.3f}")
+    plt.xlim(0, _FPMAX)                                           # zoom into the operating region (FP-count <= _FPMAX)
+    plt.ylim(0.0, 1.05)
+    plt.xlabel('FP count (per-block false alarms)')
+    plt.ylabel('TPR')
+    plt.title(f'§33 fixed-thr ROC — Accuracy flow, parsimony={_policy} '
+              f'(MODE shipped config/method; marker = PINNED anomaly_thr={EVAL_FIXED_THR:g}; legend pAUC over FP<={_FPMAX})')
+    plt.legend(loc='lower right', fontsize=8)
+    plt.grid(alpha=0.3)
+    plt.tight_layout()
+    plt.show()
+    print(f"[§33] Accuracy flow | policy={_policy} -- frozen MODE config per curve "
+          f"(op = PINNED anomaly_thr={EVAL_FIXED_THR:g}; centroidZ_thr pinned 0.5/0.4; pAUC15 over FP<={_FPMAX}):")
+    for _l in _cfg_lines:
+        print(_l)
+    print()
+
+print(f"§33 fixed-thr ROC overlay (4 policies, Accuracy flow = 4 figures): each curve = §32's MODE shipped config")
+print(f"  (pinned centroidZ_thr + OOF-selected weight knobs) swept over anomaly_thr on ALL data (in-sample, mildly")
+print(f"  optimistic); the marker is the PINNED operating point anomaly_thr={EVAL_FIXED_THR:g}. Curves/configs read")
+print(f"  as in §31; data taken from §32's EVAL_FIXED_CACHE. §30/§32 OOF tables remain the headline.")
+
+# ----------------------------------------------------------------------------
+
+
+# ----------------------------------------------------------------------------
+
+# Cell 42
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION (§26): OOF two-metric comparison toolkit — prereqs: SETUP + Comparison toolkit + clf classifier (§24) + the REFACTORED LOFO selector (run_lofo returns per_fall) =====
 # # Honest replacement for the parked in-sample F1/F2 comparison cells. Ranks the composable token methods
@@ -4135,7 +4320,7 @@ print(f"  headline; policy='none' ~= the prior §31.")
 
 # ----------------------------------------------------------------------------
 
-# Cell 41
+# Cell 43
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION (§27): OOF single-method headline table — prereqs: §26 toolkit =====
 # # Runs each roster method through LOFO ONCE (fills LOFO_CACHE) and prints the evaluation_protocol.md §7
@@ -4162,7 +4347,7 @@ print(f"  headline; policy='none' ~= the prior §31.")
 
 # ----------------------------------------------------------------------------
 
-# Cell 42
+# Cell 44
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION (§28): OOF pairwise comparison (two co-primary metrics) — prereqs: §26 toolkit (+ §27 fills the cache) =====
 # # Each pair asks "is A better than B?" with Metric 1 (paired dTPR CI) and Metric 2 (paired median dlead CI +
@@ -4181,7 +4366,7 @@ print(f"  headline; policy='none' ~= the prior §31.")
 
 # ----------------------------------------------------------------------------
 
-# Cell 43
+# Cell 45
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: drop <-> velocity (TP/FN) — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # # Self-contained: selects (and caches) the methods it needs via ensure_selected; depends on no other section.
@@ -4198,7 +4383,7 @@ print(f"  headline; policy='none' ~= the prior §31.")
 
 # ----------------------------------------------------------------------------
 
-# Cell 44
+# Cell 46
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: drop <-> velocity (FP) — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # # Self-contained: re-derives the comparison via ensure_selected (does not depend on the TP/FN cell).
@@ -4212,7 +4397,7 @@ print(f"  headline; policy='none' ~= the prior §31.")
 
 # ----------------------------------------------------------------------------
 
-# Cell 45
+# Cell 47
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: accel quadratic-Az vs numeric-Az — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # # numeric_acceleration is declared HERE (local); the quadratic centroidAz_history comes from SETUP (cell 8).
@@ -4271,7 +4456,7 @@ print(f"  headline; policy='none' ~= the prior §31.")
 
 # ----------------------------------------------------------------------------
 
-# Cell 46
+# Cell 48
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: accel ROC sweep (drop / weighted-velocity / accel) — prereqs: SETUP (cells 1-10) =====
 # # --- Cell 34 (B): accel ROC sweep (anomaly-threshold sweep, gap in [2,3,4], HVRAE) ---
@@ -4334,7 +4519,7 @@ print(f"  headline; policy='none' ~= the prior §31.")
 
 # ----------------------------------------------------------------------------
 
-# Cell 47
+# Cell 49
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: classifier (accel-only / mvp-only / both / neither) — prereqs: SETUP + Toolkit (31a) =====
 # for gap in GAPS:
@@ -4386,7 +4571,7 @@ print(f"  headline; policy='none' ~= the prior §31.")
 
 # ----------------------------------------------------------------------------
 
-# Cell 48
+# Cell 50
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: MVP (velocity) vs Accel demo — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # # Plots both methods' effective anomaly thresholds, predicted heights (1st-order velocity, 2nd-order
@@ -4427,7 +4612,7 @@ print(f"  headline; policy='none' ~= the prior §31.")
 
 # ----------------------------------------------------------------------------
 
-# Cell 49
+# Cell 51
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: accel <-> velocity (TP/FN) — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # config_results_av = {}
@@ -4441,7 +4626,7 @@ print(f"  headline; policy='none' ~= the prior §31.")
 
 # ----------------------------------------------------------------------------
 
-# Cell 50
+# Cell 52
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: accel <-> velocity (FP) — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # # Self-contained: re-derives the comparison via ensure_selected (does not depend on the TP/FN cell).
@@ -4455,7 +4640,7 @@ print(f"  headline; policy='none' ~= the prior §31.")
 
 # ----------------------------------------------------------------------------
 
-# Cell 51
+# Cell 53
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: accel_weight_thr <-> velocity — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # # accel_weight_thr = velocity detection + a weighted-anomaly threshold = PRODUCT of velocity's drop-ratio
@@ -4493,7 +4678,7 @@ print(f"  headline; policy='none' ~= the prior §31.")
 
 # ----------------------------------------------------------------------------
 
-# Cell 52
+# Cell 54
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: clf_weight <-> velocity_weight (eval + lead-time) — prereqs: SETUP + Toolkit (31a) + clf_weight classifier cell =====
 # # velocity_weight+clf_weight = velocity detection + effective-anomaly threshold = PRODUCT of velocity's

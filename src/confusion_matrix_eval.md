@@ -1,7 +1,8 @@
 # Confusion-matrix evaluation (block-FP + causal-TP, two flows)
 
 This document describes the per-group confusion-matrix method comparison implemented in
-`src/mmpredict.ipynb` cells **§29** (toolkit), **§30** (table), and **§31** (ROC). It reuses the shared
+`src/mmpredict.ipynb` cells **§29** (toolkit), **§30** (table), and **§31** (ROC), plus the
+**fixed-operating-point variant** in **§32** (table) and **§33** (ROC). It reuses the shared
 out-of-fold partition from the `clf_weight` classifier (Cell 33). For that partition and the classifier
 see [clf_weight.md](clf_weight.md); for the base causal detector see
 [compute_metric_early_predict.md](compute_metric_early_predict.md).
@@ -174,6 +175,46 @@ to run that pass **once** per knob and make everything else pure counting:
 
 ---
 
+## Fixed-operating-point variant (§32 table, §33 ROC)
+
+§30/§31 **sweep** both thresholds (`centroidZ_thr` over the knob grid and `anomaly_thr` over
+`EVAL_THR_GRID`). §32/§33 answer a different question — *at one fixed operating point, how do the methods
+compare on Accuracy, and what do their ROC curves look like?* — by **pinning** both thresholds and letting
+only the weight knobs vary:
+
+- **`anomaly_thr` = 0.6** for every method (pinned to the `EVAL_THR_GRID` value at index `_FIXED_OP_IDX`,
+  so §33's marker lands on exactly the threshold §32 scored at).
+- **`centroidZ_thr` = 0.5** for methods that include `velocity_weight`, **0.4** for those that don't
+  (`_fixed_cz`).
+- Only the **weight knobs** (`scale`/`power`, `scale_accel`, `scale_clf`) are still OOF-selected, **by
+  train Accuracy**, over the **same** `StratifiedGroupKFold(10)` folds (`EVAL_FOLDS`): decide on the 9
+  train folds, apply the winner to the held-out fold **at the same pinned `anomaly_thr`**, pool the 10
+  held-out folds into one OOF confusion matrix.
+
+**§32 table.** One table **per parsimony policy** (all four), with **only** the `A:Acc` column and the
+`A TP/FP/FN/TN` cells (single Accuracy flow — no F1, no Recall/CI). The method set is the §30 set **plus
+`clf_weight+accel_weight`** (canonical `accel_weight+clf_weight`) plus the bare `drop` baseline. The
+Accuracy-axis monotonicity check runs as in §30 (the non-velocity standalones — `accel_weight`,
+`clf_weight`, `clf_weight+accel_weight`, `drop` — ride raw-drop candidates and are excluded). Per-method
+winners are cached in **`EVAL_FIXED_CACHE`** (keyed by `(canonical_method, policy)`) for §33.
+
+**§33 ROC.** The §31 ROC for this regime: **four figures** (one per policy, Accuracy flow only), each
+overlaying the 8 methods. Per method the non-threshold knobs are frozen to §32's **MODE** shipped config
+(`aggregate_mode` over the per-fold winners), then `anomaly_thr` is swept on **all** falls/blocks for the
+curve shape — but the **operating-point marker is the pinned `anomaly_thr=0.6`**, not the
+score-maximizing threshold. Reuses §31's `_pauc`/`_fmt_knob`/`_FPMAX`/`_eval_cmap` and prints the frozen
+configs the same way; data comes from §32's `EVAL_FIXED_CACHE`.
+
+**Why it's cheap / correct.** `centroidZ_thr` is baked into the candidate set inside
+`lofo_scores`/`detect_falls`, so pinning it = **filtering** §29's cached `_eval_per_knob` list to the
+configs whose `centroidZ_thr` matches the pin — the 6 `EVAL_METHODS` reuse §30's cache for free, only
+`clf_weight+accel_weight` runs a fresh detector grid. `anomaly_thr` is **not** in the knob dict; the §29
+score contract (`score ≥ T` ⟺ `detect_falls(threshold=T)`) means pinning it = scoring at a single
+`T=0.6` via the existing `eval_confusion`/`cells_over_grid`. The four policies and the OOF folds are the
+**same** machinery as §30 — §32 only restricts the knob set and freezes the threshold.
+
+---
+
 ## Caveats
 
 - **Standalone `accel_weight` / `clf_weight`** ride **raw-drop** candidates (no velocity extrapolation
@@ -203,6 +244,8 @@ the method-comparison role** by §29–§31 (cells 40–… are parked). The LOF
 | parsimony (`_parsimony_axes`/`_parsimony_tuple`/`_canon_inert`), `_eval_per_knob`, `_eval_fold_summaries`, `_boot_se`, `eval_select_test(method, flow, policy)`, caches | §29 (Cell 37) |
 | four-policy comparison tables + Recall/Wilson CI + monotonicity check | §30 (Cell 38) |
 | TPR-vs-FP-count ROC overlay (4 policies × 2 flows = 8 figures, FP ≤ 15) | §31 (Cell 39) |
+| fixed-threshold Accuracy table (`eval_select_test_fixed`, `_fixed_per_knob_acc`, `_fixed_cz`, `EVAL_FIXED_CACHE`) | §32 (Cell 40) |
+| fixed-threshold ROC (4 policies, Accuracy flow; marker pinned at `anomaly_thr=0.6`) | §33 (Cell 41) |
 | reused utilities (`lofo_knob_grid`, `lofo_scores`, `aggregate_mode`, `fbeta`, `_wilson`) | Cells 31/34/35 |
 
 ### Constants
@@ -217,3 +260,6 @@ the method-comparison role** by §29–§31 (cells 40–… are parked). The LOF
 | `EVAL_PARSIMONY` | config-selection tie-break policies (all reported) | `['n_active','total_scale','none','tol_1se']` |
 | `EVAL_SEED` / `EVAL_BOOT` | bootstrap RNG seed / replicates (for `tol_1se`) | `0` / `1000` |
 | `CLF_BLOCK_L` / `CLF_BLOCK_MIN` | normal-block size / merge threshold (from Cell 33) | `50` / `25` |
+| `EVAL_FIXED_THR` | §32/§33 pinned `anomaly_thr` (= `EVAL_THR_GRID[_FIXED_OP_IDX]`) | `0.6` |
+| `_fixed_cz(method)` | §32/§33 pinned `centroidZ_thr`: `0.5` if `velocity_weight` else `0.4` | `0.5` / `0.4` |
+| `EVAL_FIXED_METHODS` | §32/§33 method set (`EVAL_METHODS` + `clf_weight+accel_weight`) | — |
