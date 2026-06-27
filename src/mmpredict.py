@@ -3872,17 +3872,44 @@ print("  drop ride raw-drop candidates (no velocity earliness) => not apples-to-
 # winners -- "decide-in-OOF, run-on-all"; winners are power-canonicalized in §29 so scale=0 methods have a
 # stable mode), then sweep anomaly_thr over EVAL_THR_GRID on ALL falls/blocks and plot x=FP-count, y=TPR.
 # FP-count (NOT FPR): FPR=FP/(FP+TN) with the huge constant TN compresses the curve near 0. x-axis capped at
-# FP<=15 (zoom into the operating region). A marker = the operating point: the MODE knob's anomaly_thr
+# FP<=_FPMAX (zoom into the operating region). A marker = the operating point: the MODE knob's anomaly_thr
 # re-selected on ALL samples by maximizing the flow score.
+#
+# LEGEND shows each curve's pAUC15 = normalized partial AUC over FP<=_FPMAX (= mean best-achievable TPR while
+# FP<=budget, averaged over the budget; in [0,1], higher = more falls caught at a low false-alarm cost). The
+# per-curve FROZEN MODE CONFIG is PRINTED above each figure (kept OUT of the legend -- 7 full configs there
+# would be unreadable), with the operating-point threshold + (FP,TPR).
 # HONESTY: the curve is the SHIPPED config's IN-SAMPLE operating curve (knobs decided with OOF guidance, but
 # the curve itself is on all data => mildly optimistic). The §30 OOF tables are the headline; this ROC is for
 # shape / operating-point comparison. The 'none'-policy ROC reproduces the pre-parsimony §31 (regression check).
 _eval_roc_methods = EVAL_METHODS + [EVAL_BASELINE]
 _eval_cmap = plt.get_cmap('tab10')
+_FPMAX = 15                                                         # FP-count x-axis cap + pAUC integration window
+
+
+def _pauc(fpc, tpr, fpmax=_FPMAX, n=151):
+    """Normalized partial AUC of the TPR-vs-FP-count curve over FP in [0, fpmax]: the mean best-achievable TPR
+    at FP<=budget, averaged over the budget in [0,fpmax]. In [0,1]; higher = more falls caught at a low
+    false-alarm cost. Uses the cumulative-max (upper-left ROC envelope) so threshold-sweep noise can't lower it."""
+    o   = np.argsort(fpc, kind='stable')
+    xf  = np.asarray(fpc, float)[o]
+    env = np.maximum.accumulate(np.asarray(tpr, float)[o])         # best TPR achievable at FP <= each point
+    grid = np.linspace(0.0, fpmax, n)
+    idx  = np.searchsorted(xf, grid, side='right') - 1             # last curve point with FP <= grid budget
+    vals = np.where(idx >= 0, env[np.clip(idx, 0, len(env) - 1)], 0.0)
+    return float((np.diff(grid) * (vals[:-1] + vals[1:]) / 2.0).sum() / fpmax)   # trapezoid (np.trapz-free; NumPy 2 safe)
+
+
+def _fmt_knob(knob):
+    """Compact one-line knob config (the operating-point anomaly_thr is reported separately)."""
+    ks = [k for k in ('centroidZ_thr', 'scale', 'power', 'scale_accel', 'scale_clf') if k in knob]
+    return '  '.join(f"{k}={knob[k]:g}" for k in ks) or '(no weight knobs)'
+
 
 for _policy in EVAL_PARSIMONY:
     for _flow, _flow_lbl in (('acc', 'Accuracy'), ('f1', 'F1')):
         plt.figure(figsize=(9, 6))
+        _cfg_lines = []
         for _ci, _m in enumerate(_eval_roc_methods):
             _winners = eval_select_test(_m, _flow, _policy)['winners']
             _mode_knob, _ = aggregate_mode(_winners)               # MODE shipped knob-config (power-canonicalized)
@@ -3891,25 +3918,37 @@ for _policy in EVAL_PARSIMONY:
             _tpr = _cells['TP'] / nF
             _fpc = _cells['FP']
             _color = _eval_cmap(_ci % 10)
-            plt.plot(_fpc, _tpr, '-', color=_color, linewidth=1.8, label=canonical_method(_m))
+            _au = _pauc(_fpc, _tpr)
+            plt.plot(_fpc, _tpr, '-', color=_color, linewidth=1.8,
+                     label=f"{canonical_method(_m)}  (pAUC15={_au:.3f})")
             _sc = flow_score_grid(_flow, _cells)                   # operating point: max flow score on all data
             _bi = int(np.lexsort((EVAL_THR_GRID, _sc))[-1])        # max score, then largest (conservative) T
             plt.scatter([_fpc[_bi]], [_tpr[_bi]], color=_color, s=70, zorder=5,
                         edgecolors='k', linewidths=0.6)
-        plt.xlim(0, 15)                                            # zoom into the operating region (FP-count <= 15)
+            _cfg_lines.append(f"    {canonical_method(_m):<40s} {_fmt_knob(_mode_knob):<52s} "
+                              f"| op_thr={EVAL_THR_GRID[_bi]:>4.1f}  op=({int(_fpc[_bi])}FP,{_tpr[_bi]:.2f}TPR)  pAUC15={_au:.3f}")
+        plt.xlim(0, _FPMAX)                                        # zoom into the operating region (FP-count <= _FPMAX)
         plt.ylim(0.0, 1.05)
         plt.xlabel('FP count (per-block false alarms)')
         plt.ylabel('TPR')
         plt.title(f'§31 ROC — Flow {_flow_lbl}, parsimony={_policy} '
-                  f'(MODE shipped config/method; marker = max-{_flow_lbl} operating point)')
+                  f'(MODE shipped config/method; marker = max-{_flow_lbl} operating point; legend pAUC over FP<={_FPMAX})')
         plt.legend(loc='lower right', fontsize=8)
         plt.grid(alpha=0.3)
         plt.tight_layout()
         plt.show()
+        # per-curve frozen MODE configs PRINTED here (kept out of the legend -- 7 full configs there is unreadable)
+        print(f"[§31] Flow {_flow_lbl} | policy={_policy} -- frozen MODE knob-config per curve "
+              f"(op = max-{_flow_lbl} operating point on all data; pAUC15 = norm. area under TPR-vs-FP over FP<={_FPMAX}):")
+        for _l in _cfg_lines:
+            print(_l)
+        print()
 
-print("§31 ROC overlay (4 policies x 2 flows = 8 figures): each curve = that (flow,policy)'s MODE shipped config")
-print("  swept over anomaly_thr on ALL data (in-sample, mildly optimistic), x-axis FP-count<=15. The §30 OOF")
-print("  tables are the headline; this is for shape / operating-point comparison. policy='none' ~= the prior §31.")
+print(f"§31 ROC overlay (4 policies x 2 flows = 8 figures): each curve = that (flow,policy)'s MODE shipped config")
+print(f"  swept over anomaly_thr on ALL data (in-sample, mildly optimistic), x-axis FP-count<={_FPMAX}. LEGEND =")
+print(f"  pAUC15 (normalized area under TPR-vs-FP over FP<={_FPMAX}; mean best-achievable TPR in that band, [0,1]).")
+print(f"  Per-curve frozen CONFIGS are PRINTED above each figure (out of the legend). §30 OOF tables are the")
+print(f"  headline; policy='none' ~= the prior §31.")
 
 # ----------------------------------------------------------------------------
 
