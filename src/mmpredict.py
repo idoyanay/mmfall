@@ -3504,20 +3504,36 @@ except Exception as _e:
 # ----------------------------------------------------------------------------
 
 # Cell 37
-# ===== SECTION (§29): confusion-matrix evaluation (block-FP + causal-TP; two flows) — prereqs: SETUP + clf classifier (Cell 33) + LOFO selector/shipping (Cells 34-35) =====
+# ===== SECTION (§29): confusion-matrix evaluation (block-FP + causal-TP; two flows × four parsimony policies) — prereqs: SETUP + clf classifier (Cell 33) + LOFO selector/shipping (Cells 34-35) =====
 # A per-group confusion-matrix select/test that REUSES the shared StratifiedGroupKFold(10) partition from
 # Cell 33 (CLF_FOLDS/fold_of) -- never re-splits. Each held-out fold contributes TP/FN from ITS fall groups
 # (causal window [F-EVAL_LB, F-EVAL_GAP]) and FP/TN from ITS normal L=50 blocks (a block is FP iff >=1 of its
 # patterns fires). Selection runs on the other 9 folds; the chosen (knob, anomaly_thr) is applied to the
-# held-out fold; pooling all 10 held-out folds gives ONE OOF confusion matrix per flow. Two parallel flows
-# differ ONLY in the config-selection score: Flow A maximizes Accuracy, Flow B maximizes F1.
-# This is DISTINCT from the LOFO cells 34-36 (leave-one-fall-out under an FP-cluster budget; no TN, no
-# confusion matrix). The only things reused from those cells are FOLDING-AGNOSTIC utilities: lofo_knob_grid
-# (knob-grid builder), lofo_scores (a detect_falls(return_scores=True) wrapper over the whole series),
-# aggregate_mode (MODE of per-fold winners) -- their 'lofo_' names are historical and impose no folding.
+# held-out fold; pooling all 10 held-out folds gives ONE OOF confusion matrix per (flow, policy).
+#
+# TWO flows differ only in the config-selection SCORE: Flow A maximizes Accuracy, Flow B maximizes F1.
+# Accuracy here is near-degenerate (huge constant TN ~1130), so a vast number of configs TIE on the train
+# score -- the tie-break does almost all the work. We therefore also sweep FOUR PARSIMONY POLICIES that
+# decide WHICH config to keep among (near-)ties; the selection key is (score, parsimony, threshold) -- the
+# parsimony term comes BEFORE the threshold (the old key buried it last, so it never fired and richer grids
+# overfit the train folds: a method scored below its own submethod).
+#   - 'n_active'    : fewest ACTIVE weight channels (scale>0 / scale_accel>0 / scale_clf>0), then total scale,
+#                     then nonlinearity -> collapses a richer method to its submethod on ties.
+#   - 'total_scale' : smallest summed weight first, then channel-count, then nonlinearity.
+#   - 'none'        : no parsimony (key = (score, conservative-threshold)) -- the control ~= the old behavior.
+#   - 'tol_1se'     : pick the SIMPLEST config (by n_active flavor) within ONE bootstrap standard error of the
+#                     best train score -- the only policy that fights a config whose train win is STRICT (not a
+#                     tie). NB: NONE of the four GUARANTEES nested monotonicity; they are biases against the
+#                     overfit, and the §30 monotonicity check is the instrument that scores them.
+# `power` (vel_power) is folded in: nonlin = power-1 only when scale>0 (inert when velocity is off), and a
+# scale=0 winner has its power canonicalized to 1.0 (so behaviorally-identical configs don't split §31's MODE
+# vote). centroidZ_thr is an OPERATING-POINT knob (like anomaly_thr) -> deliberately NOT a parsimony axis.
+#
+# DISTINCT from the LOFO cells 34-36 (leave-one-fall-out under an FP-cluster budget; no TN, no confusion
+# matrix). Reused FOLDING-AGNOSTIC utilities only: lofo_knob_grid, lofo_scores, aggregate_mode, _wilson.
 # Footgun: the causal-TP window uses the DETECTOR's lower_bound=5, NOT CLF_LOWER_BOUND=10.
-# NOTE: standalone accel_weight / clf_weight ride RAW-DROP candidates (no velocity extrapolation => no
-# velocity earliness), so they are NOT apples-to-apples with the velocity_weight curves; surfaced in §30/§31.
+# NOTE: standalone accel_weight / clf_weight ride RAW-DROP candidates (no velocity earliness), so they are
+# NOT apples-to-apples with the velocity_weight curves; surfaced in §30/§31.
 
 EVAL_GAP       = 2                                   # prediction_gap (frames) -- the shipped LOFO gap
 EVAL_LB        = 5                                   # detector lower_bound; causal-TP window is [F-EVAL_LB, F-EVAL_GAP]
@@ -3525,6 +3541,9 @@ EVAL_THR_GRID  = _THR_GRID                           # reuse Cell 34's np.arange
 EVAL_METHODS   = ['velocity_weight', 'velocity_weight+accel_weight', 'velocity_weight+clf_weight',
                   'velocity_weight+accel_weight+clf_weight', 'accel_weight', 'clf_weight']
 EVAL_BASELINE  = 'drop'                              # bare raw-drop curve on the ROC
+EVAL_PARSIMONY = ['n_active', 'total_scale', 'none', 'tol_1se']   # config-selection tie-break policies (all reported)
+EVAL_SEED      = 0                                   # bootstrap RNG seed (reproducible; per (method,flow,fold))
+EVAL_BOOT      = 1000                                # bootstrap replicates for the tol_1se band
 calc_eval      = compute_metric_early_predict(prediction_gap=EVAL_GAP, lower_bound=EVAL_LB)
 
 # --- group metadata: REUSE Part A exports (CLF_FOLDS/fold_of/clf_groups/clf_block_is_normal); do NOT re-split ---
@@ -3544,8 +3563,17 @@ for _a, _b in zip(_edges[:-1], _edges[1:]):                          # one run =
 fold_of_fall  = {int(F): int(fold_of[int(F)]) for F in allF}         # fall pattern F -> fold
 fold_of_block = {g: int(fold_of[block_lo[g]]) for g in normal_gids}  # normal block g -> fold (whole-group)
 nF, nB = len(allF), len(normal_gids)
+# per-fold train/test index lists (method-independent: depend only on fold_of_*). Built once, reused by all.
+EVAL_FOLDS = []
+for _f in range(CLF_K):
+    _trF = [F for F in allF        if fold_of_fall[int(F)] != _f]
+    _trB = [g for g in normal_gids if fold_of_block[g]     != _f]
+    _teF = [F for F in allF        if fold_of_fall[int(F)] == _f]
+    _teB = [g for g in normal_gids if fold_of_block[g]     == _f]
+    EVAL_FOLDS.append((_trF, _trB, _teF, _teB))
 print(f"[§29] eval groups: {nF} fall groups, {nB} normal L=50 blocks; folds (StratifiedGroupKFold) = {CLF_K}")
 print(f"      causal-TP window = [F-{EVAL_LB}, F-{EVAL_GAP}] (detector lower_bound); block-FP = >=1 flagged pattern")
+print(f"      selection key = (score, parsimony, threshold); policies = {EVAL_PARSIMONY}")
 
 
 def knob_flag_thr(scored):
@@ -3594,7 +3622,8 @@ def flow_score(metric, tp, fp, fn, tn):
 
 
 def flow_score_grid(metric, cells):
-    """Vectorized flow score over EVAL_THR_GRID from a cells dict of arrays (matches scalar flow_score).
+    """Vectorized flow score from a cells dict of arrays (matches scalar flow_score). Used both for the
+    EVAL_THR_GRID sweep and for the tol_1se bootstrap (where the arrays are over B resamples).
     F1 via P=TP/(TP+FP), R=TP/(TP+FN), F1=2PR/(P+R); BOTH 0/0 corners guarded to 0 (TP+FP==0 => P div0;
     TP==0 => P+R==0). Equals fbeta(tp,fp,fn,1.0) wherever the scalar is defined."""
     TP, FP, FN, TN = cells['TP'], cells['FP'], cells['FN'], cells['TN']
@@ -3620,68 +3649,140 @@ def eval_confusion(fF, fB, F_subset, blk_subset, T):
     return TP, FP, len(F_subset) - TP, len(blk_subset) - FP
 
 
+# --- parsimony (the config-complexity tie-break) ---
+def _parsimony_axes(cfg):
+    """Behavioral-complexity axes for a knob config (smaller = simpler). n_active = #active weight channels;
+    total_scale = summed weight; nonlin = power-1 but ONLY when velocity is on (power is inert when scale=0).
+    centroidZ_thr is an operating point, NOT complexity, so it is excluded."""
+    s  = cfg.get('scale', 0.0); sa = cfg.get('scale_accel', 0.0); sc = cfg.get('scale_clf', 0.0)
+    pw = cfg.get('power', 1.0)
+    n_active    = int(s > 1e-9) + int(sa > 1e-9) + int(sc > 1e-9)
+    total_scale = s + sa + sc
+    nonlin      = (pw - 1.0) if s > 1e-9 else 0.0
+    return (n_active, total_scale, nonlin)
+
+
+def _parsimony_tuple(policy, axes):
+    """Minimize-tuple for a policy. 'tol_1se' reuses the 'n_active' ordering (applied after the band filter)."""
+    n_active, total_scale, nonlin = axes
+    if policy == 'total_scale':
+        return (total_scale, n_active, nonlin)
+    return (n_active, total_scale, nonlin)              # 'n_active' and 'tol_1se'
+
+
+def _canon_inert(cfg):
+    """Canonicalize an inert knob: when velocity is off (scale=0) `power` does nothing, so pin it to 1.0 so
+    behaviorally-identical winners don't split §31's MODE vote. Byte-identical detector behavior."""
+    if cfg.get('scale', 0.0) <= 1e-9 and 'power' in cfg:
+        cfg = dict(cfg); cfg['power'] = 1.0
+    return cfg
+
+
 # --- module-level caches so §30/§31 don't recompute the (expensive) sweeps ---
-EVAL_CACHE = {}        # (canonical_method, flow) -> eval_select_test result
-_EVAL_KNOB_CACHE = {}  # canonical_method -> [(cfg, total_scale, fF, fB)]  (flow-INDEPENDENT; the costly part)
+EVAL_CACHE       = {}   # (canonical_method, flow, policy) -> eval_select_test result
+_EVAL_KNOB_CACHE = {}   # canonical_method -> [(cfg, parsimony_axes, fF, fB)]  (flow/fold/policy-INDEPENDENT; the costly part)
+_EVAL_SUMM_CACHE = {}   # (canonical_method, flow) -> per-fold per-knob (best_train_score, conservative_T)
+_METHOD_ID = {canonical_method(m): i for i, m in enumerate(EVAL_METHODS + [EVAL_BASELINE])}
+_FLOW_ID   = {'acc': 0, 'f1': 1}
 
 
 def _eval_per_knob(method):
     """Per-knob precompute over ALL falls/blocks: scored = lofo_scores(cfg, calc_eval) (the expensive
-    detect_falls pass per knob), (fF, fB) = knob_flag_thr, total_scale = scale+scale_accel+scale_clf.
-    Cached by canonical_method because it is FLOW-INDEPENDENT -- so Flow A and Flow B share ONE sweep
-    (no 2x recompute of the ~1875-knob detect_falls passes for the triple)."""
+    detect_falls pass per knob), (fF, fB) = knob_flag_thr, parsimony axes. Cached by canonical_method because
+    it is flow/fold/policy-INDEPENDENT -- so all flows & policies share ONE sweep of the ~1875-knob grid."""
     cmeth = canonical_method(method)
     if cmeth not in _EVAL_KNOB_CACHE:
         per_knob = []
         for cfg in lofo_knob_grid(method):
             fF, fB = knob_flag_thr(lofo_scores(cfg, calc_eval))
-            total_scale = cfg.get('scale', 0.0) + cfg.get('scale_accel', 0.0) + cfg.get('scale_clf', 0.0)
-            per_knob.append((cfg, total_scale, fF, fB))
+            per_knob.append((cfg, _parsimony_axes(cfg), fF, fB))
         _EVAL_KNOB_CACHE[cmeth] = per_knob
     return _EVAL_KNOB_CACHE[cmeth]
 
 
-def eval_select_test(method, flow):
-    """OOF select/test over the 10 shared StratifiedGroupKFold folds, for one method & one flow.
-    Precompute ONCE per knob: scored = lofo_scores(cfg, calc_eval) (fold/thr-independent); (fF, fB) via
-    knob_flag_thr; total_scale = scale + scale_accel + scale_clf (mirrors lofo_select). For each fold f:
-    select (knob, T) maximizing the flow score on the 9 TRAIN folds (vectorized grid sweep), key
-    (score, T, -total_scale) [max score; then larger thr (conservative); then smaller Sigma-scale (simpler)];
-    apply it to the held-out fold f via eval_confusion; accumulate. Pool all 10 held-out -> one OOF matrix.
-    Degenerate fold (0 train falls) is ruled out by Cell 33's falls/fold >= 1 assert. Returns dict with the
-    pooled cells + per-fold winners (each dict(cfg, anomaly_thr=round(T,1))). Cached by (canonical, flow)."""
+def _eval_fold_summaries(method, flow):
+    """Per fold, per knob: (best train flow-score, conservative T). Cached by (cmeth, flow) so the grid sweep
+    runs ONCE per (method, flow) and all four policies are cheap O(knobs) reductions over it. Conservative T =
+    the largest grid threshold achieving the knob's best score (np.lexsort: primary score, secondary T)."""
     cmeth = canonical_method(method)
     key = (cmeth, flow)
+    if key in _EVAL_SUMM_CACHE:
+        return _EVAL_SUMM_CACHE[key]
+    per_knob = _eval_per_knob(method)
+    fold_summ = []
+    for f in range(CLF_K):
+        trF, trB, _, _ = EVAL_FOLDS[f]
+        row = []
+        for (_cfg, _axes, fF, fB) in per_knob:
+            sc = flow_score_grid(flow, cells_over_grid(fF, fB, trF, trB))   # score over EVAL_THR_GRID
+            bi = int(np.lexsort((EVAL_THR_GRID, sc))[-1])                   # max score, then largest T
+            row.append((float(sc[bi]), float(EVAL_THR_GRID[bi])))
+        fold_summ.append(row)
+    _EVAL_SUMM_CACHE[key] = fold_summ
+    return fold_summ
+
+
+def _boot_se(fF, fB, train_F, train_blk, T, flow, rng, B=EVAL_BOOT):
+    """Bootstrap standard error of a config's train flow-score at FIXED threshold T. Resample train falls and
+    train blocks INDEPENDENTLY, with replacement (preserves the ~nF:nB imbalance; no spurious fall<->block
+    pairing); recompute the score from the precomputed flag-thresholds (no detect_falls re-run). Metric-
+    agnostic via flow_score_grid -> correctly tiny for the near-degenerate Accuracy, meaningful for F1."""
+    ff = np.array([fF[int(F)] for F in train_F], dtype=float) >= T      # per train fall: TP at T?
+    bb = np.array([fB[g]      for g in train_blk], dtype=float) >= T    # per train block: FP at T?
+    nf, nb = len(ff), len(bb)
+    if nf == 0 or nb == 0:
+        return 0.0
+    fi = rng.integers(0, nf, size=(B, nf)); bi = rng.integers(0, nb, size=(B, nb))
+    tp = ff[fi].sum(axis=1); fp = bb[bi].sum(axis=1)
+    sc = flow_score_grid(flow, dict(TP=tp, FP=fp, FN=nf - tp, TN=nb - fp))
+    return float(sc.std())
+
+
+def eval_select_test(method, flow, policy='none'):
+    """OOF select/test over the 10 shared StratifiedGroupKFold folds for one (method, flow, policy).
+    Per fold: select (knob, T) on the 9 TRAIN folds by the policy's rule, apply to the held-out fold via
+    eval_confusion, accumulate. Pool all 10 held-out -> one OOF confusion matrix. Selection key is
+    (score, parsimony, T) -- parsimony BEFORE threshold. 'none' = (score, T) only. 'tol_1se' = simplest config
+    (n_active flavor) within one bootstrap SE of the best train score. Degenerate fold (0 train falls) is ruled
+    out by Cell 33's falls/fold>=1 assert. Returns the pooled cells + per-fold winners (power-canonicalized,
+    so §31's aggregate_mode is stable). Cached by (cmeth, flow, policy)."""
+    cmeth = canonical_method(method)
+    key = (cmeth, flow, policy)
     if key in EVAL_CACHE:
         return EVAL_CACHE[key]
-    per_knob = _eval_per_knob(method)        # flow-independent precompute, shared across both flows
+    per_knob = _eval_per_knob(method)                  # [(cfg, axes, fF, fB)]
+    fold_summ = _eval_fold_summaries(method, flow)     # [fold][knob] = (best_sc, T)
+    nk = len(per_knob)
+    ptups = None
+    if policy in ('n_active', 'total_scale', 'tol_1se'):
+        ptups = [_parsimony_tuple(policy, per_knob[k][1]) for k in range(nk)]   # fold-independent
     TP = FP = FN = TN = 0
     winners = []
     for f in range(CLF_K):
-        train_F   = [F for F in allF        if fold_of_fall[int(F)]  != f]
-        train_blk = [g for g in normal_gids if fold_of_block[g]      != f]
-        test_F    = [F for F in allF        if fold_of_fall[int(F)]  == f]
-        test_blk  = [g for g in normal_gids if fold_of_block[g]      == f]
-        best_key, best_cfg, best_fF, best_fB, best_T = None, None, None, None, None
-        for cfg, total_scale, fF, fB in per_knob:
-            cells = cells_over_grid(fF, fB, train_F, train_blk)      # vectorized over EVAL_THR_GRID
-            sc = flow_score_grid(flow, cells)
-            # tie-break: max score, then larger thr, then smaller total_scale (negated).
-            bi = max(range(len(EVAL_THR_GRID)),
-                     key=lambda t: (float(sc[t]), float(EVAL_THR_GRID[t]), -total_scale))
-            cand_key = (float(sc[bi]), float(EVAL_THR_GRID[bi]), -total_scale)
-            if best_key is None or cand_key > best_key:
-                best_key, best_cfg, best_fF, best_fB, best_T = cand_key, cfg, fF, fB, float(EVAL_THR_GRID[bi])
-        tp, fp, fn, tn = eval_confusion(best_fF, best_fB, test_F, test_blk, best_T)   # apply to held-out fold
+        trF, trB, teF, teB = EVAL_FOLDS[f]
+        summ = fold_summ[f]
+        if policy == 'none':
+            widx = max(range(nk), key=lambda k: (summ[k][0], summ[k][1]))
+        elif policy in ('n_active', 'total_scale'):
+            widx = max(range(nk), key=lambda k: (summ[k][0], tuple(-x for x in ptups[k]), summ[k][1]))
+        else:                                          # tol_1se: simplest within 1 bootstrap SE of best
+            best  = max(summ[k][0] for k in range(nk))
+            b_idx = max(range(nk), key=lambda k: (summ[k][0], summ[k][1]))      # the best config (for the SE)
+            rng   = np.random.default_rng([EVAL_SEED, _METHOD_ID[cmeth], _FLOW_ID[flow], f])
+            se    = _boot_se(per_knob[b_idx][2], per_knob[b_idx][3], trF, trB, summ[b_idx][1], flow, rng)
+            elig  = [k for k in range(nk) if summ[k][0] >= best - se]
+            widx  = min(elig, key=lambda k: (ptups[k], -summ[k][1]))           # simplest, then conservative T
+        cfg, _axes, fF, fB = per_knob[widx]; T = summ[widx][1]
+        tp, fp, fn, tn = eval_confusion(fF, fB, teF, teB, T)                    # apply to held-out fold
         TP += tp; FP += fp; FN += fn; TN += tn
-        winners.append(dict(best_cfg, anomaly_thr=round(best_T, 1)))
-    res = dict(method=cmeth, flow=flow, TP=TP, FP=FP, FN=FN, TN=TN, winners=winners)
+        winners.append(dict(_canon_inert(cfg), anomaly_thr=round(T, 1)))
+    res = dict(method=cmeth, flow=flow, policy=policy, TP=TP, FP=FP, FN=FN, TN=TN, winners=winners)
     EVAL_CACHE[key] = res
     return res
 
 
 print("[§29] confusion-matrix eval toolkit ready (knob_flag_thr, cells_over_grid, flow_score[_grid], "
-      "eval_confusion, eval_select_test). Cached by (canonical_method, flow) in EVAL_CACHE.")
+      "eval_confusion, eval_select_test[policy]). Cached by (canonical_method, flow, policy) in EVAL_CACHE.")
 
 # ----------------------------------------------------------------------------
 
@@ -3689,41 +3790,74 @@ print("[§29] confusion-matrix eval toolkit ready (knob_flag_thr, cells_over_gri
 # ----------------------------------------------------------------------------
 
 # Cell 38
-# ===== SECTION (§30): method comparison table (two flows) — prereqs: §29 =====
-# Pools each method's 10 held-out folds into one OOF confusion matrix per flow, then prints a table.
-# HEADLINE columns: Flow-A's Accuracy and Flow-B's F1 (each selected by maximizing its OWN score per fold).
-# The off-diagonal "free diagnostic" (Flow-A's F1, Flow-B's Accuracy) is computable from the same pooled
-# matrices and shows how far the two selections diverge. Raw TP/FP/FN/TN per flow are printed for audit.
-# Standalone accel_weight / clf_weight ride raw-drop candidates (no velocity earliness) => NOT
-# apples-to-apples with the velocity_weight curves.
-print("=" * 116)
-print(f"§30  confusion-matrix method comparison  |  StratifiedGroupKFold({CLF_K}) OOF select/test, "
-      f"gap={EVAL_GAP}, causal-TP window [F-{EVAL_LB}, F-{EVAL_GAP}], block-FP (L={CLF_BLOCK_L})")
-print("  Flow A selects each fold's config by ACCURACY; Flow B by F1. Both pooled OOF (each group tested once).")
-print("=" * 116)
-hdr = (f"  {'method':<42s} {'A:Acc':>8s} {'A:F1':>8s}  {'B:Acc':>8s} {'B:F1':>8s}   "
-       f"{'A TP/FP/FN/TN':>20s}   {'B TP/FP/FN/TN':>20s}")
-print(hdr)
-print("-" * 116)
-for _m in EVAL_METHODS + [EVAL_BASELINE]:
-    rA = eval_select_test(_m, 'acc')
-    rB = eval_select_test(_m, 'f1')
-    accA = flow_score('acc', rA['TP'], rA['FP'], rA['FN'], rA['TN'])
-    f1A  = flow_score('f1',  rA['TP'], rA['FP'], rA['FN'], rA['TN'])
-    accB = flow_score('acc', rB['TP'], rB['FP'], rB['FN'], rB['TN'])
-    f1B  = flow_score('f1',  rB['TP'], rB['FP'], rB['FN'], rB['TN'])
-    cellsA = f"{rA['TP']}/{rA['FP']}/{rA['FN']}/{rA['TN']}"
-    cellsB = f"{rB['TP']}/{rB['FP']}/{rB['FN']}/{rB['TN']}"
-    print(f"  {rA['method']:<42s} {accA:>8.4f} {f1A:>8.3f}  {accB:>8.4f} {f1B:>8.3f}   "
-          f"{cellsA:>20s}   {cellsB:>20s}")
-print("-" * 116)
-print("How to read: Accuracy ~ const + (TP-FP)/N here (TN is a near-constant huge term), so the Accuracy")
-print("  column is a (TP-FP) PROXY compressed near 100% -- NOT a headline. F1 ignores TN => honest under the")
-print("  imbalance => THE HEADLINE scalar. Bold-equivalent columns are A:Acc and B:F1 (each flow's own score);")
-print("  A:F1 / B:Acc are the free off-diagonal diagnostic. AGREEMENT of the two rankings (A:Acc vs B:F1) =")
-print("  robust; disagreement = the method trades false alarms vs missed falls differently.")
-print("  CAVEAT: standalone accel_weight / clf_weight ride raw-drop candidates (no velocity earliness) =>")
-print("  not apples-to-apples with the velocity_weight rows.")
+# ===== SECTION (§30): method comparison tables (two flows × four parsimony policies) — prereqs: §29 =====
+# Pools each method's 10 held-out folds into one OOF confusion matrix per (flow, policy). Prints ONE table per
+# parsimony policy. Per flow we report Accuracy, F1, and Recall=caught/nF with a 95% Wilson CI (the OOF
+# catch-rate axis, reusing _wilson from Cell 34). HEADLINE per flow: Flow A's Accuracy, Flow B's F1; the
+# off-diagonal (A:F1, B:Acc) is the free diagnostic. After each table, a token-subset MONOTONICITY CHECK flags
+# any method whose OOF headline score is BELOW a nested submethod (impossible under ideal selection) and prints
+# the signed gap -- this is the instrument that scores the policies (none of the four GUARANTEES monotonicity).
+# Standalone accel_weight / clf_weight / drop ride raw-drop candidates (no velocity earliness) => NOT
+# apples-to-apples with the velocity_weight rows, and NOT nested under velocity (excluded from the check).
+
+def _rec_ci(tp):
+    """Recall (caught/nF) + 95% Wilson CI over the falls (each fall tested exactly once -> a proportion)."""
+    lo, hi = _wilson(tp, nF)
+    return tp / nF, lo, hi
+
+# nested pairs for the monotonicity check: (sub, super) where sub's tokens are a strict subset of super's,
+# AND both contain velocity_weight (raw-drop-riding standalones are not nested under velocity).
+_eval_all_methods = EVAL_METHODS + [EVAL_BASELINE]
+_eval_toks = {m: parse_method(m) for m in _eval_all_methods}
+_nested_pairs = [(a, b) for a in _eval_all_methods for b in _eval_all_methods
+                 if a != b and 'velocity_weight' in _eval_toks[a] and _eval_toks[a] < _eval_toks[b]]
+
+for _policy in EVAL_PARSIMONY:
+    print("=" * 124)
+    print(f"§30  confusion-matrix comparison  |  policy='{_policy}'  |  StratifiedGroupKFold({CLF_K}) OOF select/test, "
+          f"gap={EVAL_GAP}, causal-TP [F-{EVAL_LB},F-{EVAL_GAP}], block-FP (L={CLF_BLOCK_L})")
+    print("  Flow A selects per fold by ACCURACY; Flow B by F1. Selection key = (score, parsimony, threshold).")
+    print("=" * 124)
+    print(f"  {'method':<40s} {'A:Acc':>7s} {'A:F1':>6s} {'A:Recall[95% CI]':>20s}  "
+          f"{'B:Acc':>7s} {'B:F1':>6s} {'B:Recall[95% CI]':>20s}   {'B TP/FP/FN/TN':>18s}")
+    print("-" * 124)
+    _scores = {}    # method -> (accA, f1A, accB, f1B) for the monotonicity check
+    for _m in _eval_all_methods:
+        rA = eval_select_test(_m, 'acc', _policy)
+        rB = eval_select_test(_m, 'f1',  _policy)
+        accA = flow_score('acc', rA['TP'], rA['FP'], rA['FN'], rA['TN'])
+        f1A  = flow_score('f1',  rA['TP'], rA['FP'], rA['FN'], rA['TN'])
+        accB = flow_score('acc', rB['TP'], rB['FP'], rB['FN'], rB['TN'])
+        f1B  = flow_score('f1',  rB['TP'], rB['FP'], rB['FN'], rB['TN'])
+        rcA, loA, hiA = _rec_ci(rA['TP']); rcB, loB, hiB = _rec_ci(rB['TP'])
+        _scores[_m] = (accA, f1A, accB, f1B)
+        _ciA = f"{rcA:.2f}[{loA:.2f}-{hiA:.2f}]"; _ciB = f"{rcB:.2f}[{loB:.2f}-{hiB:.2f}]"
+        _cells = f"{rB['TP']}/{rB['FP']}/{rB['FN']}/{rB['TN']}"
+        print(f"  {rA['method']:<40s} {accA:>7.4f} {f1A:>6.3f} {_ciA:>20s}  "
+              f"{accB:>7.4f} {f1B:>6.3f} {_ciB:>20s}   {_cells:>18s}")
+    print("-" * 124)
+    # monotonicity check: super-method's OOF headline must be >= each nested sub-method's (A: Accuracy; B: F1)
+    _viol = []
+    for _sub, _sup in _nested_pairs:
+        dA = _scores[canonical_method(_sup)][0] - _scores[canonical_method(_sub)][0]   # Flow A Accuracy gap
+        dB = _scores[canonical_method(_sup)][3] - _scores[canonical_method(_sub)][3]   # Flow B F1 gap
+        if dA < -1e-9 or dB < -1e-9:
+            _viol.append(f"    {canonical_method(_sup)}  <  {canonical_method(_sub)}:  "
+                         f"dAcc={dA:+.4f}  dF1={dB:+.4f}")
+    if _viol:
+        print(f"  MONOTONICITY VIOLATIONS (super < nested sub; policy='{_policy}'):")
+        for _v in _viol: print(_v)
+    else:
+        print(f"  monotonicity OK: every nested super-method >= its sub-methods on both headline axes (policy='{_policy}').")
+    print()
+
+print("How to read: per policy, A:Acc and B:F1 are the headline columns (each flow's own score); Recall=caught/nF")
+print("  with a Wilson CI is the catch-rate axis; A:F1 is implicit (Flow-A cells -> F1). Accuracy ~ const+(TP-FP)/N")
+print("  (huge constant TN) => compressed near 100%, a (TP-FP) PROXY, not a headline. The MONOTONICITY block is the")
+print("  policy diagnostic: a richer method scoring below its nested submethod = residual selection overfit. NONE of")
+print("  the four policies GUARANTEES monotonicity (only hierarchical nested selection would); compare which policy")
+print("  has the fewest/smallest violations. CAVEAT: standalone accel_weight/clf_weight/drop ride raw-drop candidates")
+print("  (no velocity earliness) => not apples-to-apples with the velocity_weight rows; excluded from the check.")
 
 # ----------------------------------------------------------------------------
 
@@ -3731,53 +3865,50 @@ print("  not apples-to-apples with the velocity_weight rows.")
 # ----------------------------------------------------------------------------
 
 # Cell 39
-# ===== SECTION (§31): ROC overlay TPR-vs-FP-count (two flows, 7 curves) — prereqs: §29 =====
-# Two figures (Flow A, Flow B), each overlaying 7 curves: the 6 EVAL_METHODS + bare 'drop'. For each method:
-# freeze the non-threshold knobs to that flow's MODE shipped config (aggregate_mode over the per-fold
-# winners -- "decide-in-OOF, run-on-all", the shipping pattern already in the code), then sweep anomaly_thr
-# over EVAL_THR_GRID on ALL falls/blocks and plot x=FP-count (per-block false alarms), y=TPR. FP-count
-# (NOT FPR): FPR = FP/(FP+TN) with the huge constant TN compresses the whole curve near 0. A marker sits at
-# the operating point: the MODE knob's anomaly_thr re-selected on ALL samples by maximizing the flow score
-# (mirrors lofo_ship's re-calibrate-on-all, but with the flow-score objective instead of an FP budget).
+# ===== SECTION (§31): ROC overlay TPR-vs-FP-count (four policies × two flows = 8 figures) — prereqs: §29 =====
+# Per (policy, flow): one figure overlaying 7 curves (the 6 EVAL_METHODS + bare 'drop'). For each method,
+# freeze the non-threshold knobs to that (flow, policy)'s MODE shipped config (aggregate_mode over the per-fold
+# winners -- "decide-in-OOF, run-on-all"; winners are power-canonicalized in §29 so scale=0 methods have a
+# stable mode), then sweep anomaly_thr over EVAL_THR_GRID on ALL falls/blocks and plot x=FP-count, y=TPR.
+# FP-count (NOT FPR): FPR=FP/(FP+TN) with the huge constant TN compresses the curve near 0. x-axis capped at
+# FP<=15 (zoom into the operating region). A marker = the operating point: the MODE knob's anomaly_thr
+# re-selected on ALL samples by maximizing the flow score.
 # HONESTY: the curve is the SHIPPED config's IN-SAMPLE operating curve (knobs decided with OOF guidance, but
-# the curve itself is on all data => mildly optimistic). The §30 OOF table is the headline; this ROC is for
-# shape / operating-point comparison across methods.
+# the curve itself is on all data => mildly optimistic). The §30 OOF tables are the headline; this ROC is for
+# shape / operating-point comparison. The 'none'-policy ROC reproduces the pre-parsimony §31 (regression check).
 _eval_roc_methods = EVAL_METHODS + [EVAL_BASELINE]
 _eval_cmap = plt.get_cmap('tab10')
 
-for _flow, _flow_lbl in (('acc', 'Accuracy'), ('f1', 'F1')):
-    plt.figure(figsize=(9, 6))
-    for _ci, _m in enumerate(_eval_roc_methods):
-        # MODE shipped knob-config for this method & flow (aggregate_mode returns (mode_knob, votes-Counter)).
-        _winners = eval_select_test(_m, _flow)['winners']
-        _mode_knob, _ = aggregate_mode(_winners)
-        # the MODE knob's flag-thresholds over ALL falls/blocks (recompute is negligible).
-        _fF, _fB = knob_flag_thr(lofo_scores(_mode_knob, calc_eval))
-        # sweep anomaly_thr on ALL samples: TPR(T) = #{F: fF[F]>=T}/nF, FPcount(T) = #{g: fB[g]>=T}.
-        _cells = cells_over_grid(_fF, _fB, list(allF), normal_gids)
-        _tpr = _cells['TP'] / nF
-        _fpc = _cells['FP']
-        _color = _eval_cmap(_ci % 10)
-        plt.plot(_fpc, _tpr, '-', color=_color, linewidth=1.8, label=canonical_method(_m))
-        # operating-point marker: re-select the MODE knob's thr on ALL samples by maximizing the flow score.
-        _sc = flow_score_grid(_flow, _cells)
-        _bi = max(range(len(EVAL_THR_GRID)),
-                  key=lambda t: (float(_sc[t]), float(EVAL_THR_GRID[t])))
-        plt.scatter([_fpc[_bi]], [_tpr[_bi]], color=_color, s=70, zorder=5,
-                    edgecolors='k', linewidths=0.6)
-    plt.xlabel('FP count (per-block false alarms)')
-    plt.ylabel('TPR')
-    plt.ylim(0.0, 1.05)
-    plt.title(f'§31 confusion-matrix ROC overlay — Flow {_flow_lbl} '
-              f'(MODE shipped config per method; markers = max-{_flow_lbl} operating point)')
-    plt.legend(loc='lower right', fontsize=8)
-    plt.grid(alpha=0.3)
-    plt.tight_layout()
-    plt.show()
+for _policy in EVAL_PARSIMONY:
+    for _flow, _flow_lbl in (('acc', 'Accuracy'), ('f1', 'F1')):
+        plt.figure(figsize=(9, 6))
+        for _ci, _m in enumerate(_eval_roc_methods):
+            _winners = eval_select_test(_m, _flow, _policy)['winners']
+            _mode_knob, _ = aggregate_mode(_winners)               # MODE shipped knob-config (power-canonicalized)
+            _fF, _fB = knob_flag_thr(lofo_scores(_mode_knob, calc_eval))   # over ALL falls/blocks
+            _cells = cells_over_grid(_fF, _fB, list(allF), normal_gids)
+            _tpr = _cells['TP'] / nF
+            _fpc = _cells['FP']
+            _color = _eval_cmap(_ci % 10)
+            plt.plot(_fpc, _tpr, '-', color=_color, linewidth=1.8, label=canonical_method(_m))
+            _sc = flow_score_grid(_flow, _cells)                   # operating point: max flow score on all data
+            _bi = int(np.lexsort((EVAL_THR_GRID, _sc))[-1])        # max score, then largest (conservative) T
+            plt.scatter([_fpc[_bi]], [_tpr[_bi]], color=_color, s=70, zorder=5,
+                        edgecolors='k', linewidths=0.6)
+        plt.xlim(0, 15)                                            # zoom into the operating region (FP-count <= 15)
+        plt.ylim(0.0, 1.05)
+        plt.xlabel('FP count (per-block false alarms)')
+        plt.ylabel('TPR')
+        plt.title(f'§31 ROC — Flow {_flow_lbl}, parsimony={_policy} '
+                  f'(MODE shipped config/method; marker = max-{_flow_lbl} operating point)')
+        plt.legend(loc='lower right', fontsize=8)
+        plt.grid(alpha=0.3)
+        plt.tight_layout()
+        plt.show()
 
-print("§31 ROC overlay: each curve = the flow's MODE shipped config swept over anomaly_thr on ALL data")
-print("  (in-sample operating curve, mildly optimistic). The §30 OOF table is the headline; this is for")
-print("  shape / operating-point comparison. Marker = the flow-score-optimal threshold on all samples.")
+print("§31 ROC overlay (4 policies x 2 flows = 8 figures): each curve = that (flow,policy)'s MODE shipped config")
+print("  swept over anomaly_thr on ALL data (in-sample, mildly optimistic), x-axis FP-count<=15. The §30 OOF")
+print("  tables are the headline; this is for shape / operating-point comparison. policy='none' ~= the prior §31.")
 
 # ----------------------------------------------------------------------------
 

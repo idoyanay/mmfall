@@ -49,8 +49,45 @@ Two flows run over the **same** folds and differ **only** in the per-fold select
 In both flows, for each of the 10 folds the selection sweeps the **knobs and `anomaly_thr` jointly** on
 the **9 train folds** (there is **no FP budget** — Accuracy/F1 already penalize false alarms), applies
 the chosen `(knob, thr)` to the **held-out fold**, and pools all 10 held-out folds into one OOF
-confusion matrix. Tie-break is `(score, thr, −Σscale)`: highest score, then larger threshold (more
-conservative), then smaller total scale (simpler config). `Σscale = scale + scale_accel + scale_clf`.
+confusion matrix.
+
+### Selection key + parsimony policies
+
+The selection key is **`(score, parsimony, threshold)`** — parsimony comes **before** the threshold.
+This ordering matters because **Accuracy is near-degenerate** here (a huge constant TN ⇒ scores cluster
+in a tiny band), so a vast number of configs **tie** on the train score and the tie-break does almost
+all the work. (The earlier key buried parsimony *last*, after threshold, so it never fired — richer
+grids overfit the train folds and a method could score **below its own submethod**.)
+
+Because "simplest" can be defined several ways, §29 runs **four parsimony policies in parallel** and
+§30/§31 report all four:
+
+| Policy | Rule (config-complexity, smaller = simpler) |
+|---|---|
+| `n_active` | fewest **active weight channels** (`scale>0` / `scale_accel>0` / `scale_clf>0`), then total scale, then nonlinearity — collapses a richer method to its submethod on score-ties |
+| `total_scale` | smallest **summed weight** (`scale + scale_accel + scale_clf`) first, then channel-count, then nonlinearity |
+| `none` | **no parsimony** (key = `(score, threshold)`) — the control, ≈ the pre-parsimony behavior |
+| `tol_1se` | the **simplest** config (`n_active` flavor) within **one bootstrap standard error** of the best train score — the only policy that can beat a config whose train win is **strict** (not a tie) |
+
+Complexity axes are `scale`, `scale_accel`, `scale_clf`, and **`power`** (`vel_power`); `centroidZ_thr`
+is an **operating-point** knob (like `anomaly_thr`) and is deliberately **not** a parsimony axis. `power`
+is folded in as a *tertiary* axis `nonlin = power − 1` that counts **only when velocity is active**
+(`scale > 0`); when `scale = 0` the velocity term is off and `power` is inert, so a `scale=0` winner has
+its `power` **canonicalized to 1.0** at store time (so behaviorally-identical configs don't split §31's
+MODE vote). The conservative threshold (largest `T` achieving the knob's best score) is the final
+tie-break in every policy.
+
+The **`tol_1se` band** is a **bootstrap SE** of the best config's train score: resample the train falls
+and train blocks **independently, with replacement** (`B=1000`, seeded per `(method, flow, fold)`),
+recompute the score at the config's **fixed** selected threshold from the precomputed flag-thresholds
+(no detector re-run), `SE = std`. It is **metric-agnostic** — so the band is correctly **tiny for the
+near-degenerate Accuracy** (Flow A ⇒ `tol_1se ≈ none`) and **meaningful for F1** (Flow B).
+
+> **No policy *guarantees* monotonicity.** The `ε=0` policies (`n_active`, `total_scale`) only fix
+> *ties*; `tol_1se` additionally fights *strict* train-wins but still selects each method independently,
+> so a richer method can still land below a nested submethod. The four policies are **biases** against
+> the overfit; the §30 monotonicity check is the **instrument that scores them**. The only construction
+> that would *guarantee* nested monotonicity is hierarchical nested-model selection (out of scope here).
 
 ---
 
@@ -73,14 +110,24 @@ confusion matrix. The only things reused from those cells are folding-agnostic u
 
 ---
 
-## How to read the two scores
+## How to read the scores
+
+§30 prints **one table per parsimony policy**. Per flow it reports:
 
 - **Accuracy** ≈ `const + (TP − FP)/N`: TN is a near-constant huge term that compresses Accuracy near
   100%, so the Accuracy column is a **(TP − FP) proxy**, not a headline.
 - **F1** ignores TN, so it is **honest under the class imbalance** → **the headline scalar**.
+- **Recall = caught / `nF`** ("caught/50") with a **95% Wilson CI** (`_wilson(TP, nF)`, the project's
+  OOF catch-rate convention) — the explicit "did we catch the fall" axis, CI-bounded, separate from F1.
 - **Ranking agreement** between Flow A (by Accuracy) and Flow B (by F1) signals a **robust** method;
-  disagreement means the method trades false alarms vs missed falls differently. §30 also prints the
-  **off-diagonal free diagnostic** (Flow A's F1 and Flow B's Accuracy) from the same pooled matrices.
+  disagreement means the method trades false alarms vs missed falls differently. The **off-diagonal free
+  diagnostic** (Flow A's F1, Flow B's Accuracy) comes from the same pooled matrices.
+
+**Monotonicity check.** After each policy's table, §30 flags every **nested** pair (`sub`'s tokens ⊂
+`super`'s, both containing `velocity_weight`) where the super-method's OOF headline (Accuracy for Flow A,
+F1 for Flow B) is **below** the sub-method's, printing the **signed gap**. Standalone
+`accel_weight`/`clf_weight`/`drop` ride raw-drop candidates (not nested under velocity) and are excluded.
+A violation = residual selection overfit; compare which policy has the fewest/smallest violations.
 
 ---
 
@@ -97,29 +144,33 @@ to run that pass **once** per knob and make everything else pure counting:
    matrix via `n − searchsorted(sort(flags), grid, side='left')`. **`side='left'` is load-bearing**: it
    counts `#{flag ≥ T}`, matching `detect_falls`' `loss ≥ thr`; `'right'` would count `#{flag > T}` and
    silently diverge at ties.
-3. **Flow-independent caching** — the per-knob precompute is cached per `canonical_method`
-   (`_EVAL_KNOB_CACHE`), so Flow A and Flow B share **one** detector sweep; results are cached per
-   `(canonical_method, flow)` in `EVAL_CACHE` so §30/§31 don't recompute.
+3. **Flow- and policy-independent caching** — the per-knob precompute (one detector sweep per knob) is
+   cached per `canonical_method` (`_EVAL_KNOB_CACHE`), and the per-fold per-knob train scores are cached
+   per `(canonical_method, flow)` (`_EVAL_SUMM_CACHE` via `_eval_fold_summaries`). So **all** flows and
+   **all four** parsimony policies share **one** detector sweep and **one** train-score sweep — the four
+   policies are cheap O(knobs) reductions. Final results are cached per `(canonical_method, flow, policy)`
+   in `EVAL_CACHE`.
 
 ---
 
 ## ROC overlay (§31)
 
-Two figures (one per flow), each overlaying **7 curves**: the 6 `EVAL_METHODS` plus the bare `drop`
-baseline. For each method:
+**Eight figures** — one per `(policy, flow)` pair (4 parsimony policies × 2 flows) — each overlaying
+**7 curves**: the 6 `EVAL_METHODS` plus the bare `drop` baseline. For each method:
 
-- **Non-threshold knobs are frozen** to that flow's **MODE** shipped config —
-  `aggregate_mode(winners)` over the per-fold winners ("decide-in-OOF, run-on-all").
+- **Non-threshold knobs are frozen** to that `(flow, policy)`'s **MODE** shipped config —
+  `aggregate_mode(winners)` over the per-fold winners ("decide-in-OOF, run-on-all"). Winners are
+  power-canonicalized in §29, so `scale=0` methods have a stable mode.
 - The MODE knob is **swept over `anomaly_thr` on ALL falls/blocks**, plotting **x = FP-count**
   (per-block false alarms, **NOT** FPR — the huge constant TN would compress FPR near 0) and
-  **y = TPR**.
+  **y = TPR**. The **x-axis is capped at FP-count ≤ 15** to zoom into the operating region.
 - A **marker** sits at the operating point: the MODE knob's `anomaly_thr` re-selected on **all** samples
-  by maximizing the flow score (mirrors `lofo_ship`'s re-calibrate-on-all, with the flow-score
-  objective instead of a budget).
+  by maximizing the flow score.
 
 > **Honesty:** the ROC curve is the **shipped config's in-sample operating curve** (knobs decided with
-> OOF guidance, but the curve itself is drawn on all data ⇒ mildly optimistic). The **§30 OOF table is
-> the headline**; the ROC is for shape / operating-point comparison.
+> OOF guidance, but the curve itself is drawn on all data ⇒ mildly optimistic). The **§30 OOF tables are
+> the headline**; the ROC is for shape / operating-point comparison. The **`none`-policy** ROC reproduces
+> the pre-parsimony §31 (a built-in regression check).
 
 ---
 
@@ -147,11 +198,12 @@ the method-comparison role** by §29–§31 (cells 40–… are parked). The LOF
 
 | Piece | Where |
 |---|---|
-| shared partition (`CLF_FOLDS` / `fold_of`) | Cell 33 (`mmpredict.py:3094-3124`) — see clf_weight.md |
-| group metadata, `knob_flag_thr`, `cells_over_grid`, `flow_score[_grid]`, `eval_confusion`, `eval_select_test`, caches | §29 (Cell 37, `mmpredict.py:3504-3682`) |
-| two-flow comparison table + "how to read" | §30 (Cell 38) |
-| TPR-vs-FP-count ROC overlay (×2 flows, 7 curves + markers) | §31 (Cell 39) |
-| reused utilities (`lofo_knob_grid`, `lofo_scores`, `aggregate_mode`, `fbeta`) | Cells 31/34/35 |
+| shared partition (`CLF_FOLDS` / `fold_of`) | Cell 33 — see clf_weight.md |
+| group metadata, `knob_flag_thr`, `cells_over_grid`, `flow_score[_grid]`, `eval_confusion` | §29 (Cell 37) |
+| parsimony (`_parsimony_axes`/`_parsimony_tuple`/`_canon_inert`), `_eval_per_knob`, `_eval_fold_summaries`, `_boot_se`, `eval_select_test(method, flow, policy)`, caches | §29 (Cell 37) |
+| four-policy comparison tables + Recall/Wilson CI + monotonicity check | §30 (Cell 38) |
+| TPR-vs-FP-count ROC overlay (4 policies × 2 flows = 8 figures, FP ≤ 15) | §31 (Cell 39) |
+| reused utilities (`lofo_knob_grid`, `lofo_scores`, `aggregate_mode`, `fbeta`, `_wilson`) | Cells 31/34/35 |
 
 ### Constants
 
@@ -162,4 +214,6 @@ the method-comparison role** by §29–§31 (cells 40–… are parked). The LOF
 | `EVAL_THR_GRID` | anomaly_thr sweep (reuses `_THR_GRID = np.arange(0,10,0.1)`) | — |
 | `EVAL_METHODS` | 6 compared methods | velocity / +accel_weight / +clf_weight / +both / accel_weight / clf_weight |
 | `EVAL_BASELINE` | bare raw-drop ROC curve | `'drop'` |
+| `EVAL_PARSIMONY` | config-selection tie-break policies (all reported) | `['n_active','total_scale','none','tol_1se']` |
+| `EVAL_SEED` / `EVAL_BOOT` | bootstrap RNG seed / replicates (for `tol_1se`) | `0` / `1000` |
 | `CLF_BLOCK_L` / `CLF_BLOCK_MIN` | normal-block size / merge threshold (from Cell 33) | `50` / `25` |
