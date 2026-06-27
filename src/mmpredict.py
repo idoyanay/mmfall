@@ -3813,14 +3813,14 @@ _nested_pairs = [(a, b) for a in _eval_all_methods for b in _eval_all_methods
                  if a != b and 'velocity_weight' in _eval_toks[a] and _eval_toks[a] < _eval_toks[b]]
 
 for _policy in EVAL_PARSIMONY:
-    print("=" * 124)
+    print("=" * 146)
     print(f"§30  confusion-matrix comparison  |  policy='{_policy}'  |  StratifiedGroupKFold({CLF_K}) OOF select/test, "
           f"gap={EVAL_GAP}, causal-TP [F-{EVAL_LB},F-{EVAL_GAP}], block-FP (L={CLF_BLOCK_L})")
     print("  Flow A selects per fold by ACCURACY; Flow B by F1. Selection key = (score, parsimony, threshold).")
-    print("=" * 124)
+    print("=" * 146)
     print(f"  {'method':<40s} {'A:Acc':>7s} {'A:F1':>6s} {'A:Recall[95% CI]':>20s}  "
-          f"{'B:Acc':>7s} {'B:F1':>6s} {'B:Recall[95% CI]':>20s}   {'B TP/FP/FN/TN':>18s}")
-    print("-" * 124)
+          f"{'B:Acc':>7s} {'B:F1':>6s} {'B:Recall[95% CI]':>20s}   {'A TP/FP/FN/TN':>18s}  {'B TP/FP/FN/TN':>18s}")
+    print("-" * 146)
     _scores = {}    # method -> (accA, f1A, accB, f1B) for the monotonicity check
     for _m in _eval_all_methods:
         rA = eval_select_test(_m, 'acc', _policy)
@@ -3832,10 +3832,11 @@ for _policy in EVAL_PARSIMONY:
         rcA, loA, hiA = _rec_ci(rA['TP']); rcB, loB, hiB = _rec_ci(rB['TP'])
         _scores[_m] = (accA, f1A, accB, f1B)
         _ciA = f"{rcA:.2f}[{loA:.2f}-{hiA:.2f}]"; _ciB = f"{rcB:.2f}[{loB:.2f}-{hiB:.2f}]"
-        _cells = f"{rB['TP']}/{rB['FP']}/{rB['FN']}/{rB['TN']}"
+        _cellsA = f"{rA['TP']}/{rA['FP']}/{rA['FN']}/{rA['TN']}"
+        _cellsB = f"{rB['TP']}/{rB['FP']}/{rB['FN']}/{rB['TN']}"
         print(f"  {rA['method']:<40s} {accA:>7.4f} {f1A:>6.3f} {_ciA:>20s}  "
-              f"{accB:>7.4f} {f1B:>6.3f} {_ciB:>20s}   {_cells:>18s}")
-    print("-" * 124)
+              f"{accB:>7.4f} {f1B:>6.3f} {_ciB:>20s}   {_cellsA:>18s}  {_cellsB:>18s}")
+    print("-" * 146)
     # monotonicity check: super-method's OOF headline must be >= each nested sub-method's (A: Accuracy; B: F1)
     _viol = []
     for _sub, _sup in _nested_pairs:
@@ -3852,12 +3853,12 @@ for _policy in EVAL_PARSIMONY:
     print()
 
 print("How to read: per policy, A:Acc and B:F1 are the headline columns (each flow's own score); Recall=caught/nF")
-print("  with a Wilson CI is the catch-rate axis; A:F1 is implicit (Flow-A cells -> F1). Accuracy ~ const+(TP-FP)/N")
-print("  (huge constant TN) => compressed near 100%, a (TP-FP) PROXY, not a headline. The MONOTONICITY block is the")
-print("  policy diagnostic: a richer method scoring below its nested submethod = residual selection overfit. NONE of")
-print("  the four policies GUARANTEES monotonicity (only hierarchical nested selection would); compare which policy")
-print("  has the fewest/smallest violations. CAVEAT: standalone accel_weight/clf_weight/drop ride raw-drop candidates")
-print("  (no velocity earliness) => not apples-to-apples with the velocity_weight rows; excluded from the check.")
+print("  with a Wilson CI is the catch-rate axis; A/B TP/FP/FN/TN are the raw pooled cells per flow. Accuracy ~")
+print("  const+(TP-FP)/N (huge constant TN) => compressed near 100%, a (TP-FP) PROXY, not a headline. The")
+print("  MONOTONICITY block is the policy diagnostic: a richer method scoring below its nested submethod = residual")
+print("  selection overfit. NONE of the four policies GUARANTEES monotonicity (only hierarchical nested selection")
+print("  would); compare which policy has the fewest/smallest violations. CAVEAT: standalone accel_weight/clf_weight/")
+print("  drop ride raw-drop candidates (no velocity earliness) => not apples-to-apples with the velocity_weight rows.")
 
 # ----------------------------------------------------------------------------
 
