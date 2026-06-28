@@ -4078,6 +4078,29 @@ print("  Accuracy). Accuracy ~ const+(TP-FP)/N (huge constant TN) so it is compr
 print("  TP/FP/FN/TN cells alongside it. clf_weight+accel_weight is NEW vs §30. Winners are cached in")
 print("  EVAL_FIXED_CACHE and consumed by the §33 ROC. (Contrast §30, which SWEEPS both thresholds.)")
 
+# --- drop-method anomaly_thr sensitivity probe (centroidZ_thr=0.4 pinned; sweep a few LOW thresholds) ---
+# 'drop' has no weight knobs, so its §32 config is unique (just centroidZ_thr=0.4) and the OOF pooled matrix
+# equals the all-data matrix; here that single config is re-scored at several anomaly_thr values BELOW the
+# pinned 0.6 to see how Accuracy / TP/FP/FN/TN move as the anomaly gate loosens (lower thr -> more TP & FP).
+_drop_pk, _ = _fixed_per_knob_acc('drop')
+assert len(_drop_pk) == 1, f"'drop' should have a single centroidZ_thr=0.4 config, got {len(_drop_pk)}"
+_d_fF, _d_fB = _drop_pk[0][2], _drop_pk[0][3]
+print()
+print("=" * 96)
+print(f"§32  'drop' anomaly_thr sensitivity  |  centroidZ_thr=0.4 (pinned)  |  over ALL {nF} falls / {nB} blocks")
+print("=" * 96)
+print(f"  {'anomaly_thr':>11s} {'A:Acc':>7s}   {'TP/FP/FN/TN':>18s}")
+print("-" * 96)
+for _T in (0.05, 0.1, 0.2, 0.3, EVAL_FIXED_THR):
+    _tp, _fp, _fn, _tn = eval_confusion(_d_fF, _d_fB, list(allF), normal_gids, _T)
+    _a = flow_score('acc', _tp, _fp, _fn, _tn)
+    _cells = f"{_tp}/{_fp}/{_fn}/{_tn}"
+    _tag = '  <- §32 pin' if abs(_T - EVAL_FIXED_THR) < 1e-9 else ''
+    print(f"  {_T:>11.2f} {_a:>7.4f}   {_cells:>18s}{_tag}")
+print("-" * 96)
+print("  Lower anomaly_thr loosens the anomaly gate -> more candidates fire -> TP and FP both rise; Accuracy")
+print("  tracks (const TN + (TP - FP))/N. (This probes the 'drop' baseline only; the table above is at 0.6.)")
+
 # ----------------------------------------------------------------------------
 
 
