@@ -1117,9 +1117,9 @@ def plot_fall_window(gt_frame, centroidZ_history, loss_histories,
                      predicted_point=None,
                      predicted_points=None,
                      accel_history=None,
-                     accel_color="g",
+                     accel_color="g", third_axis_label=None,
                      ylim_left=None,
-                     ylim_right=None):
+                     ylim_right=None, ax=None, show=True):
     """
     Dual-axis plot: centroidZ (left y) + secondary signal (right y) around gt_frame.
 
@@ -1156,7 +1156,10 @@ def plot_fall_window(gt_frame, centroidZ_history, loss_histories,
     anom_hi = min(len(first_loss), plot_hi - (win_len - 1))
     anom_frames = np.arange(anom_lo + (win_len - 1), anom_hi + (win_len - 1))
 
-    fig, ax1 = plt.subplots(figsize=(13, 4) if accel_history is not None else (12, 4))
+    if ax is None:
+        fig, ax1 = plt.subplots(figsize=(13, 4) if accel_history is not None else (12, 4))
+    else:
+        ax1 = ax
     ax1.set_xlabel("Frame")
     ax1.set_ylabel("Centroid Z (m)", color="k")
     ax1.plot(frames, centroidZ_history[plot_lo:plot_hi], "k-", linewidth=2, label="centroidZ")
@@ -1200,7 +1203,7 @@ def plot_fall_window(gt_frame, centroidZ_history, loss_histories,
     if accel_history is not None:
         ax3 = ax1.twinx()
         ax3.spines["right"].set_position(("axes", 1.12))  # offset the third spine
-        ax3.set_ylabel("Accel (m/s$^2$)", color=accel_color)
+        ax3.set_ylabel(third_axis_label if third_axis_label is not None else "Accel (m/s$^2$)", color=accel_color)
         if isinstance(accel_history, dict):
             for _nm, (_arr, _col) in accel_history.items():
                 ax3.plot(frames, np.asarray(_arr)[plot_lo:plot_hi], color=_col,
@@ -1236,16 +1239,22 @@ def plot_fall_window(gt_frame, centroidZ_history, loss_histories,
     lines2, labels2 = ax2.get_legend_handles_labels()
     lines3, labels3 = (ax3.get_legend_handles_labels() if ax3 is not None else ([], []))
     ax1.legend(lines1 + lines2 + lines3, labels1 + labels2 + labels3, loc="upper left", fontsize="small")
-    if title and subtitle:
+    if ax is not None:
+        _paneltitle = ' — '.join([_s for _s in (title, subtitle) if _s])
+        if _paneltitle:
+            ax1.set_title(_paneltitle, fontsize=9)
+    elif title and subtitle:
         fig.suptitle(title, fontsize=13)
         ax1.set_title(subtitle, fontsize=10, color='gray')
     elif title:
         plt.title(title)
-    plt.tight_layout()
-    if save_path:
+    if ax is None:
+        plt.tight_layout()
+    if save_path and ax is None:
         fig.savefig(save_path, dpi=150, bbox_inches='tight')
         print(f'Saved: {save_path}')
-    plt.show()
+    if show:
+        plt.show()
 
 def cluster_detections(detected_falls_idx, cluster_win_len=20):
     clustered = []
@@ -4164,6 +4173,224 @@ print(f"  as in §31; data taken from §32's EVAL_FIXED_CACHE. §30/§32 OOF tab
 # ----------------------------------------------------------------------------
 
 # Cell 42
+# ===== SECTION (§34): fixed-threshold ROC — velocity_weight+clf_weight vs drop (policy='none' only) — prereqs: §31, §32, §33 =====
+# A FOCUSED §33: ONE figure, ONLY policy='none', ONLY the two headline methods (velocity_weight+clf_weight and
+# the bare drop baseline). Identical machinery/look to §33 -- each method frozen to its §32 policy='none' MODE
+# shipped config (aggregate_mode over the per-fold winners; pinned centroidZ_thr 0.5/0.4 + OOF-selected weight
+# knobs), anomaly_thr swept over EVAL_THR_GRID on ALL falls/blocks (x=FP-count, y=TPR, x capped at FP<=_FPMAX),
+# marker = the PINNED anomaly_thr=EVAL_FIXED_THR. Reuses §31's _pauc/_fmt_knob/_FPMAX/_eval_cmap and §29's
+# knob_flag_thr/cells_over_grid; the frozen config is PRINTED under the figure. Isolates the milestone-5 headline
+# method (velocity_weight+clf_weight) against the raw baseline.
+_roc34_methods = ['velocity_weight+clf_weight', 'drop']
+_roc34_policy  = 'none'
+
+plt.figure(figsize=(9, 6))
+_cfg_lines = []
+for _ci, _m in enumerate(_roc34_methods):
+    _winners = eval_select_test_fixed(_m, _roc34_policy)['winners']
+    _mode_knob, _ = aggregate_mode(_winners)                  # §32 policy='none' MODE shipped config
+    _fF, _fB = knob_flag_thr(lofo_scores(_mode_knob, calc_eval))     # over ALL falls/blocks
+    _cells = cells_over_grid(_fF, _fB, list(allF), normal_gids)
+    _tpr = _cells['TP'] / nF
+    _fpc = _cells['FP']
+    _color = _eval_cmap(_ci % 10)
+    _au = _pauc(_fpc, _tpr)
+    plt.plot(_fpc, _tpr, '-', color=_color, linewidth=1.8,
+             label=f"{canonical_method(_m)}  (pAUC15={_au:.3f})")
+    plt.scatter([_fpc[_FIXED_OP_IDX]], [_tpr[_FIXED_OP_IDX]], color=_color, s=70, zorder=5,
+                edgecolors='k', linewidths=0.6)               # operating point = PINNED anomaly_thr (not maximized)
+    _cfg_lines.append(f"    {canonical_method(_m):<40s} {_fmt_knob(_mode_knob):<52s} "
+                      f"| op_thr={EVAL_THR_GRID[_FIXED_OP_IDX]:>4.1f}  "
+                      f"op=({int(_fpc[_FIXED_OP_IDX])}FP,{_tpr[_FIXED_OP_IDX]:.2f}TPR)  pAUC15={_au:.3f}")
+plt.xlim(0, _FPMAX)                                           # zoom into the operating region (FP-count <= _FPMAX)
+plt.ylim(0.0, 1.05)
+plt.xlabel('FP count (per-block false alarms)')
+plt.ylabel('TPR')
+plt.title(f"§34 fixed-thr ROC — velocity_weight+clf_weight vs drop, policy='{_roc34_policy}' "
+          f"(MODE shipped config; marker = PINNED anomaly_thr={EVAL_FIXED_THR:g}; legend pAUC over FP<={_FPMAX})")
+plt.legend(loc='lower right', fontsize=9)
+plt.grid(alpha=0.3)
+plt.tight_layout()
+plt.show()
+print(f"[§34] Accuracy flow | policy='{_roc34_policy}' -- frozen MODE config per curve "
+      f"(op = PINNED anomaly_thr={EVAL_FIXED_THR:g}; centroidZ_thr pinned 0.5/0.4; pAUC15 over FP<={_FPMAX}):")
+for _l in _cfg_lines:
+    print(_l)
+print()
+print(f"§34 focused fixed-thr ROC (policy='none'): velocity_weight+clf_weight vs the bare drop baseline, swept")
+print(f"  over anomaly_thr on ALL data (in-sample, mildly optimistic); marker = pinned anomaly_thr={EVAL_FIXED_THR:g}.")
+print(f"  Same machinery as §33; isolates the milestone-5 headline method against the baseline. §30/§32 OOF")
+print(f"  tables remain the headline.")
+
+# ----------------------------------------------------------------------------
+
+
+# ----------------------------------------------------------------------------
+
+# Cell 43
+# ===== SECTION: milestone-5 demo (clf_weight earns earlier prediction) — prereqs: §32 (Cell 40, eval_select_test_fixed), LOFO (aggregate_mode), clf classifier (Cell 33) =====
+# --- Milestone 5 Demo (compare): TWO stacked panels; every method at its §33 (cell 41) policy='none' SHIPPED config, anomaly_thr=0.2 ---
+#   Effective anomaly thr = anomaly_thr / weight at the F-gap decision window (cell-44 convention); weight = vel_w*clf_w.
+#   first-detect line = earliest detection in [F-PRE, F+PRE] (may be AT/AFTER the fall). "predict >=0.2s" := det <= F-2.
+#   TOP    (drop vs velocity_weight): H-lines anomaly_thr + eff(velocity_weight); V-lines drop first-det, velocity_weight first-det, gt_fall.
+#   BOTTOM (velocity_weight vs velocity_weight+clf_weight): H-lines anomaly_thr + eff(velocity_weight) + eff(velocity_weight+clf_weight);
+#          V-lines velocity_weight first-det, velocity_weight+clf_weight first-det, gt_fall.
+#   Exposes M5_VEL_CFG / M5_VELCLF_CFG / M5_GAP / M5_FALL_F (a 2nd bottom-criterion fall for the deep-look cell).
+M5_METHODS  = ['drop', 'velocity_weight', 'velocity_weight+clf_weight']
+M5_POLICY   = 'none'
+M5_ANOM_THR = 0.2
+M5_GAP      = EVAL_GAP
+M5_PRE      = 30
+M5_TOP_F    = None; M5_BOT_F = None; M5_FALL_F = None     # set an int frame to override any panel's fall
+_m5_cz      = {'drop': 0.4, 'velocity_weight': 0.5, 'velocity_weight+clf_weight': 0.5}
+
+def _m5_first_in(dets, F, lo, hi):
+    win = sorted(d for d in dets if F + lo <= d <= F + hi)
+    return win[0] if win else None
+
+def _m5_eff_thr(cfg, F):
+    """Effective anomaly threshold = anomaly_thr / (vel_w*clf_w) at the F-gap decision window. Returns (eff, vel_w, clf_w)."""
+    end_win = int(F) - M5_GAP; start_win = end_win - 9
+    if start_win < 0 or end_win >= len(centroidZ_history):
+        return M5_ANOM_THR, 1.0, 1.0
+    est_Z = centroidZ_history[end_win] + centroidVz_history[end_win] * (M5_GAP * 0.1)
+    Z_ref = centroidZ_history[start_win]
+    ratio = max(0.0, (Z_ref - est_Z) / Z_ref) if Z_ref > 0 else 0.0
+    vel_w = 1 + cfg.get('scale', 0.0) * (ratio ** cfg.get('power', 1.0))
+    clf_w = 1 + cfg.get('scale_clf', 0.0) * clf_score_history[start_win]
+    return M5_ANOM_THR / (vel_w * clf_w), vel_w, clf_w
+
+# §33 shipped MODE config per method (policy='none')
+_m5_cfgs = {}
+for _m in M5_METHODS:
+    _knob, _ = aggregate_mode(eval_select_test_fixed(_m, M5_POLICY)['winners'])
+    assert abs(_knob['centroidZ_thr'] - _m5_cz[_m]) < 1e-9, f"{_m}: shipped centroidZ_thr {_knob['centroidZ_thr']} != {_m5_cz[_m]}"
+    _m5_cfgs[_m] = _knob
+M5_VEL_CFG    = _m5_cfgs['velocity_weight']
+M5_VELCLF_CFG = dict(_m5_cfgs['velocity_weight+clf_weight'], anomaly_thr=M5_ANOM_THR)   # consumed by the deep-look cell
+
+_m5_dets    = {_m: calc_eval.detect_falls(HVRAE_loss_history, centroidZ_history, M5_ANOM_THR, **_lofo_kwargs(_m5_cfgs[_m]))[0]
+               for _m in M5_METHODS}
+_pred02     = lambda _m, F: _m5_first_in(_m5_dets[_m], F, -M5_PRE, -2) is not None       # predicts >=0.2s before?
+_first_near = lambda _m, F: _m5_first_in(_m5_dets[_m], F, -M5_PRE, M5_PRE)               # first-detect frame near F (may be >=F)
+_prelead    = lambda _m, F: (F - _m5_first_in(_m5_dets[_m], F, -M5_PRE, -1)) if _m5_first_in(_m5_dets[_m], F, -M5_PRE, -1) is not None else -1
+def _m5_off(frame, F):
+    d = F - frame
+    return f"F-{d} ({d*0.1:.1f}s before)" if d > 0 else ("F (at fall)" if d == 0 else f"F+{-d} ({-d*0.1:.1f}s after)")
+
+_allF  = [int(x) for x in gt_start_falls]
+_top_c = [F for F in _allF if _pred02('velocity_weight', F) and not _pred02('drop', F)]
+_bot_c = [F for F in _allF if _pred02('velocity_weight+clf_weight', F) and not _pred02('velocity_weight', F)]
+print(f"[M5] shipped policy='{M5_POLICY}' + anomaly_thr={M5_ANOM_THR}, centroidZ_thr=0.4(drop)/0.5(vel,vel+clf):")
+for _m in M5_METHODS:
+    print(f"     {_m:32s} {_m5_cfgs[_m]}  -> predicts >=0.2s on {sum(_pred02(_m, F) for F in _allF)}/{len(_allF)} falls")
+print(f"[M5] TOP candidates (velocity_weight>=0.2s & drop fails):       {_top_c}")
+print(f"[M5] BOTTOM candidates (velocity_weight fails & vel+clf>=0.2s): {_bot_c}")
+if not _top_c or not _bot_c:
+    _ls = lambda _m, F: (f"{_prelead(_m,F)*0.1:.1f}s" if _prelead(_m,F) >= 0 else "miss")
+    print("[M5] per-fall earliest-pre-fall lead  drop | velocity_weight | velocity_weight+clf_weight:")
+    for F in _allF:
+        print(f"     F={F}: {_ls('drop',F):>5s} | {_ls('velocity_weight',F):>5s} | {_ls('velocity_weight+clf_weight',F):>5s}")
+
+# pick: TOP prefer drop never fires near F, then larger velocity_weight lead; BOTTOM prefer velocity_weight fires(F-1), then larger vel+clf lead
+_top_sorted = sorted(_top_c, key=lambda F: (0 if _first_near('drop', F) is None else 1, -_prelead('velocity_weight', F), F))
+_bot_sorted = sorted(_bot_c, key=lambda F: (0 if _prelead('velocity_weight', F) >= 0 else 1, -_prelead('velocity_weight+clf_weight', F), F))
+if M5_TOP_F  is None: M5_TOP_F  = _top_sorted[0] if _top_sorted else None
+if M5_BOT_F  is None: M5_BOT_F  = _bot_sorted[0] if _bot_sorted else None
+if M5_FALL_F is None: M5_FALL_F = next((F for F in _bot_sorted if F != M5_BOT_F), M5_BOT_F)   # 2nd bottom fall (else reuse)
+assert M5_TOP_F is not None, "no TOP fall (velocity_weight>=0.2s & drop fails) at anomaly_thr=0.2 -- set M5_TOP_F from the table."
+assert M5_BOT_F is not None, "no BOTTOM fall (velocity_weight fails & velocity_weight+clf_weight>=0.2s) -- set M5_BOT_F from the table."
+if M5_FALL_F == M5_BOT_F:
+    print("[M5] NOTE: only one BOTTOM-criterion fall -> the deep-look (cell 44) reuses the bottom-panel fall.")
+print(f"\n[M5] TOP fall F={M5_TOP_F}  |  BOTTOM fall F={M5_BOT_F}  |  deep-look fall F={M5_FALL_F}")
+
+_eff_vel_top    = _m5_eff_thr(M5_VEL_CFG,    M5_TOP_F)[0]
+_eff_vel_bot    = _m5_eff_thr(M5_VEL_CFG,    M5_BOT_F)[0]
+_eff_velclf_bot = _m5_eff_thr(M5_VELCLF_CFG, M5_BOT_F)[0]
+_bw_end    = M5_BOT_F - M5_GAP
+_bot_predZ = centroidZ_history[_bw_end] + centroidVz_history[_bw_end] * (M5_GAP * 0.1)   # extrapolated Z at the fall (as in cell 44)
+def _m5_vline(_m, F, color):
+    fr = _first_near(_m, F)
+    return [(fr, color, f"{_m} first={_m5_off(fr, F)}")] if fr is not None else []
+
+fig, (axT, axB) = plt.subplots(2, 1, figsize=(13, 9))
+plot_fall_window(gt_frame=M5_TOP_F, centroidZ_history=centroidZ_history,
+                 loss_histories={"Anomaly Score": (HVRAE_loss_history, "r")}, gt_label="gt_start_fall", plot_margin=M5_PRE,
+                 threshold_line=[(M5_ANOM_THR, "gray", f"anomaly_thr={M5_ANOM_THR}"),
+                                 (_eff_vel_top, "orange", f"eff_thr velocity_weight={_eff_vel_top:.3f}")],
+                 labeled_detections=_m5_vline('drop', M5_TOP_F, "blue") + _m5_vline('velocity_weight', M5_TOP_F, "magenta"),
+                 title="drop vs velocity_weight",
+                 subtitle=f"shipped policy='{M5_POLICY}' + anomaly_thr={M5_ANOM_THR}: velocity_weight predicts >=0.2s, drop fails",
+                 ax=axT, show=False)
+plot_fall_window(gt_frame=M5_BOT_F, centroidZ_history=centroidZ_history,
+                 loss_histories={"Anomaly Score": (HVRAE_loss_history, "r")}, gt_label="gt_start_fall", plot_margin=M5_PRE,
+                 threshold_line=[(M5_ANOM_THR, "gray", f"anomaly_thr={M5_ANOM_THR}"),
+                                 (_eff_vel_bot, "orange", f"eff_thr velocity_weight={_eff_vel_bot:.3f}"),
+                                 (_eff_velclf_bot, "green", f"eff_thr velocity_weight+clf_weight={_eff_velclf_bot:.3f}")],
+                 labeled_detections=_m5_vline('velocity_weight', M5_BOT_F, "magenta") + _m5_vline('velocity_weight+clf_weight', M5_BOT_F, "green"),
+                 predicted_point=(M5_BOT_F, _bot_predZ, f"predicted Z={_bot_predZ:.2f}m"),
+                 accel_history={"clf_score": (clf_score_history, "b")}, accel_color="b", third_axis_label="clf onset prob.",
+                 title="velocity_weight vs velocity_weight+clf_weight",
+                 subtitle=f"shipped policy='{M5_POLICY}' + anomaly_thr={M5_ANOM_THR}: velocity_weight fails >=0.2s, +clf_weight succeeds",
+                 ax=axB, show=False)
+fig.suptitle("Milestone 5: clf_weight earns earlier prediction (shipped configs, anomaly_thr=0.2)", fontsize=14)
+fig.tight_layout()
+fig.savefig(os.path.join(project_path, 'data', 'DS2', 'milestone5_demo.png'), dpi=150, bbox_inches='tight')
+plt.show()
+
+# ----------------------------------------------------------------------------
+
+# ----------------------------------------------------------------------------
+
+# Cell 44
+# --- Milestone 5 Demo: velocity_weight+clf_weight deep look (adds a clf_score_history axis) ---
+# Cell-26-style deep look of velocity_weight+clf_weight on a SECOND bottom-criterion fall (M5_FALL_F:
+# velocity_weight+clf_weight predicts >=0.2s before, velocity_weight does not), at the §33 shipped config +
+# anomaly_thr=0.2. Adds a THIRD y-axis + curve for clf_score_history, and THREE effective-threshold H-lines:
+# anomaly_thr, eff(velocity_weight only, via M5_VEL_CFG), eff(velocity_weight+clf_weight) -- showing velocity then
+# clf each lower the bar. (loss is window-aligned; centroidZ/clf_score are per-frame; weights at the F-gap window.)
+_m5_cfg   = M5_VELCLF_CFG     # §33 shipped velocity_weight+clf_weight config + anomaly_thr=0.2 (from the compare cell)
+demo_gap  = M5_GAP            # gap = 2 (from the compare cell)
+frame_dur = 0.1; win_len = 10
+_scale    = _m5_cfg.get('scale', 1.0); _power = _m5_cfg.get('power', 1.0); _sclf = _m5_cfg.get('scale_clf', 0.0)
+_anom_thr = _m5_cfg['anomaly_thr']
+_scaleA   = M5_VEL_CFG.get('scale', 0.0); _powerA = M5_VEL_CFG.get('power', 1.0)   # velocity_weight-only config
+
+gt_hit    = int(M5_FALL_F)
+end_win   = gt_hit - demo_gap
+start_win = end_win - (win_len - 1)
+estimated_Z = centroidZ_history[end_win] + centroidVz_history[end_win] * (demo_gap * frame_dur)
+Z_ref     = centroidZ_history[start_win]
+ratio     = max(0, (Z_ref - estimated_Z) / Z_ref) if Z_ref > 0 else 0
+vel_w     = 1 + _scale  * (ratio ** _power)        # velocity weight (velocity_weight+clf_weight config)
+vel_wA    = 1 + _scaleA * (ratio ** _powerA)       # velocity weight (velocity_weight-only config)
+anom_idx  = end_win - (win_len - 1)
+clf_w     = 1 + _sclf * clf_score_history[anom_idx]
+effective_thr = _anom_thr / (vel_w * clf_w)        # eff thr, velocity_weight+clf_weight
+eff_vel       = _anom_thr / vel_wA                 # eff thr, velocity_weight only
+anomaly_score = HVRAE_loss_history[anom_idx] if 0 <= anom_idx < len(HVRAE_loss_history) else 0
+pred_frame = end_win + demo_gap
+
+plot_fall_window(
+    gt_frame=gt_hit, centroidZ_history=centroidZ_history,
+    loss_histories={"Anomaly Score": (HVRAE_loss_history, "r")},
+    right_axis="anomaly", gt_label="gt_start_fall", plot_margin=15,
+    labeled_detections=[(start_win, "green", f"win_start={start_win}"), (end_win, "cyan", f"win_end={end_win}")],
+    predicted_point=(pred_frame, estimated_Z, f"predicted Z={estimated_Z:.2f}m"),
+    threshold_line=[(_anom_thr, "gray", f"anomaly_thr={_anom_thr:g}"),
+                    (eff_vel, "orange", f"eff_thr velocity_weight={eff_vel:.3f}"),
+                    (effective_thr, "purple", f"eff_thr velocity_weight+clf_weight={effective_thr:.3f}")],
+    accel_history={"clf_score": (clf_score_history, "b")}, accel_color="b", third_axis_label="clf onset prob.",
+    title="Milestone 5: velocity_weight+clf_weight deep look",
+    subtitle=(f"gap={demo_gap}, vel_w={vel_w:.2f}(s={_scale:g},p={_power:g}) clf_w={clf_w:.2f}(s_clf={_sclf:g}) | "
+              f"anomaly_thr={_anom_thr:g} -> eff(velocity_weight)={eff_vel:.3f} -> eff(+clf)={effective_thr:.3f}"),
+)
+
+# ----------------------------------------------------------------------------
+
+# ----------------------------------------------------------------------------
+
+# Cell 45
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION (§26): OOF two-metric comparison toolkit — prereqs: SETUP + Comparison toolkit + clf classifier (§24) + the REFACTORED LOFO selector (run_lofo returns per_fall) =====
 # # Honest replacement for the parked in-sample F1/F2 comparison cells. Ranks the composable token methods
@@ -4343,7 +4570,7 @@ print(f"  as in §31; data taken from §32's EVAL_FIXED_CACHE. §30/§32 OOF tab
 
 # ----------------------------------------------------------------------------
 
-# Cell 43
+# Cell 46
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION (§27): OOF single-method headline table — prereqs: §26 toolkit =====
 # # Runs each roster method through LOFO ONCE (fills LOFO_CACHE) and prints the evaluation_protocol.md §7
@@ -4370,7 +4597,7 @@ print(f"  as in §31; data taken from §32's EVAL_FIXED_CACHE. §30/§32 OOF tab
 
 # ----------------------------------------------------------------------------
 
-# Cell 44
+# Cell 47
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION (§28): OOF pairwise comparison (two co-primary metrics) — prereqs: §26 toolkit (+ §27 fills the cache) =====
 # # Each pair asks "is A better than B?" with Metric 1 (paired dTPR CI) and Metric 2 (paired median dlead CI +
@@ -4389,7 +4616,7 @@ print(f"  as in §31; data taken from §32's EVAL_FIXED_CACHE. §30/§32 OOF tab
 
 # ----------------------------------------------------------------------------
 
-# Cell 45
+# Cell 48
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: drop <-> velocity (TP/FN) — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # # Self-contained: selects (and caches) the methods it needs via ensure_selected; depends on no other section.
@@ -4406,7 +4633,7 @@ print(f"  as in §31; data taken from §32's EVAL_FIXED_CACHE. §30/§32 OOF tab
 
 # ----------------------------------------------------------------------------
 
-# Cell 46
+# Cell 49
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: drop <-> velocity (FP) — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # # Self-contained: re-derives the comparison via ensure_selected (does not depend on the TP/FN cell).
@@ -4420,7 +4647,7 @@ print(f"  as in §31; data taken from §32's EVAL_FIXED_CACHE. §30/§32 OOF tab
 
 # ----------------------------------------------------------------------------
 
-# Cell 47
+# Cell 50
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: accel quadratic-Az vs numeric-Az — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # # numeric_acceleration is declared HERE (local); the quadratic centroidAz_history comes from SETUP (cell 8).
@@ -4479,7 +4706,7 @@ print(f"  as in §31; data taken from §32's EVAL_FIXED_CACHE. §30/§32 OOF tab
 
 # ----------------------------------------------------------------------------
 
-# Cell 48
+# Cell 51
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: accel ROC sweep (drop / weighted-velocity / accel) — prereqs: SETUP (cells 1-10) =====
 # # --- Cell 34 (B): accel ROC sweep (anomaly-threshold sweep, gap in [2,3,4], HVRAE) ---
@@ -4542,7 +4769,7 @@ print(f"  as in §31; data taken from §32's EVAL_FIXED_CACHE. §30/§32 OOF tab
 
 # ----------------------------------------------------------------------------
 
-# Cell 49
+# Cell 52
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: classifier (accel-only / mvp-only / both / neither) — prereqs: SETUP + Toolkit (31a) =====
 # for gap in GAPS:
@@ -4594,7 +4821,7 @@ print(f"  as in §31; data taken from §32's EVAL_FIXED_CACHE. §30/§32 OOF tab
 
 # ----------------------------------------------------------------------------
 
-# Cell 50
+# Cell 53
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: MVP (velocity) vs Accel demo — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # # Plots both methods' effective anomaly thresholds, predicted heights (1st-order velocity, 2nd-order
@@ -4635,7 +4862,7 @@ print(f"  as in §31; data taken from §32's EVAL_FIXED_CACHE. §30/§32 OOF tab
 
 # ----------------------------------------------------------------------------
 
-# Cell 51
+# Cell 54
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: accel <-> velocity (TP/FN) — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # config_results_av = {}
@@ -4649,7 +4876,7 @@ print(f"  as in §31; data taken from §32's EVAL_FIXED_CACHE. §30/§32 OOF tab
 
 # ----------------------------------------------------------------------------
 
-# Cell 52
+# Cell 55
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: accel <-> velocity (FP) — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # # Self-contained: re-derives the comparison via ensure_selected (does not depend on the TP/FN cell).
@@ -4663,7 +4890,7 @@ print(f"  as in §31; data taken from §32's EVAL_FIXED_CACHE. §30/§32 OOF tab
 
 # ----------------------------------------------------------------------------
 
-# Cell 53
+# Cell 56
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: accel_weight_thr <-> velocity — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # # accel_weight_thr = velocity detection + a weighted-anomaly threshold = PRODUCT of velocity's drop-ratio
@@ -4701,7 +4928,7 @@ print(f"  as in §31; data taken from §32's EVAL_FIXED_CACHE. §30/§32 OOF tab
 
 # ----------------------------------------------------------------------------
 
-# Cell 54
+# Cell 57
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: clf_weight <-> velocity_weight (eval + lead-time) — prereqs: SETUP + Toolkit (31a) + clf_weight classifier cell =====
 # # velocity_weight+clf_weight = velocity detection + effective-anomaly threshold = PRODUCT of velocity's
