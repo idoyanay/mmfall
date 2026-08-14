@@ -3533,6 +3533,822 @@ for _m in LOFO_METHODS:
 # ----------------------------------------------------------------------------
 
 # Cell 39
+# ===== SECTION (A-LOFO §1): LOFO-ACCURACY selector — MIRRORS the LOFO selector cell — prereqs: SETUP + comparison-toolkit + clf classifier + LOFO selector/shipping cells =====
+# Stage 1 of 7 in an Accuracy-objective mirror of the ENTIRE LOFO program path. Each stage is its own cell
+# and mirrors exactly one original LOFO cell, so the Accuracy LOFO's results pass through every check,
+# comparison and diagram the FP-budget LOFO's results do:
+#
+#   A-LOFO §1 selector          <- mirrors "LOFO selector" cell        (run_lofo   -> run_alofo)
+#   A-LOFO §2 cross-check+cache <- mirrors "LOFO self cross-check"     (lofo_cached-> alofo_cached)
+#   A-LOFO §3 shipping fns      <- mirrors "LOFO shipping"             (lofo_ship  -> alofo_ship)
+#   A-LOFO §4 run              <- mirrors "LOFO_SHIP = {} ..." run     (LOFO_SHIP  -> ALOFO_SHIP)
+#   A-LOFO §5 head-to-head     <- mirrors "LOFO head-to-head" (§ parked there; ACTIVE here) + its 2 diagrams
+#   A-LOFO §6 two-metric OOF   <- mirrors "§26 OOF comparison toolkit" (parked there; ACTIVE here)
+#   A-LOFO §7 headline table   <- mirrors "§27 OOF single-method table"(parked there; ACTIVE here)
+#   A-LOFO §8 cross-objective  <- NEW: budget-LOFO vs Accuracy-LOFO, paired on the same 50 falls
+#
+# THE ONLY SEMANTIC CHANGE anywhere in the mirror is the per-fold selection objective:
+#
+#   LOFO:   anomaly_thr := left edge of the top FP<=LOFO_BUDGET plateau   [a CONSTRAINT]
+#           winner      := max (TPR, mean_lead, thr, -total_scale) over FEASIBLE configs
+#   HERE:   anomaly_thr := argmax Accuracy over _THR_GRID                 [an OBJECTIVE]
+#           winner      := max (ACC, mean_lead, thr, -total_scale)   <- only TPR -> Accuracy
+#
+# Everything else is identical and mostly REUSED VERBATIM from the LOFO cells: same leave-one-fall-out
+# folding over the 50 DS2 falls, same lofo_knob_grid, same lofo_scores/_lofo_kwargs detect_falls pass, same
+# _THR_GRID, same _tpr_lead/_wilson, same find_tpfpfn held-out scoring on the FULL GT, same aggregate_mode
+# MODE shipping, same LOFO_METHODS roster, same OOF-TPR + Wilson headline.
+#
+# WHY A NEW NEGATIVE POOL: Accuracy needs TN, and LOFO's cluster-FP counting has none. So the negatives are
+# the normal L=50 blocks from the clf cell (clf_groups / clf_block_is_normal -- already a LOFO-cell prereq):
+# a block is FP iff >=1 of its patterns fires. That is exactly the confusion-matrix eval's (§29) block-FP
+# labeling, but WITHOUT §29's StratifiedGroupKFold -- the folding here stays leave-one-FALL-out. This cell
+# is therefore self-contained w.r.t. §29 (which runs later); every global it creates is _alofo_*/ALOFO_*-
+# prefixed and clobbers nothing.
+#
+# THREE HONEST CAVEATS (read before quoting a number):
+#  1. Accuracy changes the SELECTION, not the headline. LOFO's held-out unit is ONE fall and carries no
+#     negatives, so a pooled held-out matrix would be FP=TN=0 and its Accuracy would collapse to the
+#     OOF-TPR. The headline stays OOF-TPR (directly comparable to the LOFO cell's); the shipped config's
+#     all-50 block-FP / (TP-FP) is printed beside it so the false-alarm side stays visible.
+#  2. Accuracy ~ const + (TP-FP)/N with N = 49 falls + ALOFO_NB normal blocks (TN is a huge near-constant),
+#     so it is compressed near 100% and is really a (TP-FP) PROXY -- the in-fold TP/FP are printed raw.
+#  3. Negatives are NOT held out (every fold selects against all blocks). That is inherited, not new:
+#     lofo_calibrate likewise counts FP over the whole series every fold. The falls -- the folding unit --
+#     are held out properly.
+# DEVIATION (performance, not semantics): flags are precomputed once per knob (`_alofo_prep`) instead of
+# recomputed inside calibrate, mirroring how the LOFO cell precomputes `scored_by_knob` once.
+import collections
+
+# --- negatives: normal L=50 blocks + their inclusive pattern spans (mirrors §29's block metadata; recomputed
+# --- here so this cell does not depend on §29). Namespaced _alofo_* so it clobbers nothing.
+_alofo_allF = np.array(sorted(int(x) for x in gt_start_falls))
+assert (~clf_block_is_normal[clf_groups[_alofo_allF]]).all(), \
+    "every GT fall must land in a fall group (not a normal block)"
+_alofo_normal_gids = [int(g) for g in range(len(clf_block_is_normal)) if clf_block_is_normal[g]]
+_alofo_lo, _alofo_hi = {}, {}
+_a_order = np.argsort(clf_groups, kind='stable')                   # group patterns -> contiguous runs
+_a_sg    = clf_groups[_a_order]
+_a_edges = np.r_[0, np.where(np.diff(_a_sg) != 0)[0] + 1, len(_a_sg)]
+for _a, _b in zip(_a_edges[:-1], _a_edges[1:]):
+    _g = int(_a_sg[_a])
+    if clf_block_is_normal[_g]:
+        _idx = _a_order[_a:_b]
+        _alofo_lo[_g] = int(_idx.min()); _alofo_hi[_g] = int(_idx.max())
+ALOFO_NB = len(_alofo_normal_gids)
+print(f"[A-LOFO §1] negatives: {ALOFO_NB} normal L={CLF_BLOCK_L} blocks; positives: {len(_alofo_allF)} falls "
+      f"(leave-one-FALL-out folding, exactly as the LOFO cell; blocks shared across folds)")
+
+
+def alofo_flags(scored, calc):
+    """Per-fall and per-block FLAG VALUES from a knob's fold/threshold-independent (det, score) list.
+    Fall F is flagged at anomaly_thr T iff max score over dets in the CAUSAL window
+    [F - calc.lower_bound, F - calc.prediction_gap] >= T -- window read from `calc`, never hardcoded, so it
+    tracks lead_time_for_fall / find_tpfpfn. Normal block g is flagged iff max score over dets in
+    [_alofo_lo[g], _alofo_hi[g]] >= T. Both windows INCLUSIVE (left-search on lo, right-search on hi).
+    Returns (fF, bv): the fall->flag dict (subset per fold) and the SORTED per-block flag array."""
+    if len(scored):
+        d = np.array([x[0] for x in scored]); s = np.array([x[1] for x in scored], dtype=float)
+        o = np.argsort(d); d, s = d[o], s[o]
+    else:
+        d = np.array([], dtype=int); s = np.array([], dtype=float)
+
+    def mx(lo, hi):                                                # max score over dets in INCLUSIVE [lo, hi]
+        a = np.searchsorted(d, lo, 'left'); b = np.searchsorted(d, hi, 'right')
+        return float(s[a:b].max()) if b > a else -np.inf
+
+    fF = {int(F): mx(int(F) - calc.lower_bound, int(F) - calc.prediction_gap) for F in _alofo_allF}
+    bv = np.sort(np.array([mx(_alofo_lo[g], _alofo_hi[g]) for g in _alofo_normal_gids], dtype=float))
+    return fF, bv
+
+
+def _alofo_acc_grid(fF, bv, in_fold_gts, grid=_THR_GRID):
+    """Vectorized (Accuracy, TP, FP) over the whole `grid` for one knob: TP/FN from `in_fold_gts` only
+    (the folding unit), FP/TN from ALL normal blocks (as LOFO counts FP over the whole series every fold).
+    #{flag >= T} = n - searchsorted(sorted_flags, T, 'left'): side='left' is LOAD-BEARING -- it counts
+    flags STRICTLY LESS than T, so n - that = #{>= T}, matching detect_falls' `loss >= thr` at ties
+    ('right' would give #{> T} and break the >= equivalence). -inf flags never count at T >= 0."""
+    fv = np.sort(np.array([fF[int(F)] for F in in_fold_gts], dtype=float)) if len(in_fold_gts) \
+        else np.array([], dtype=float)
+    nf, nb = len(fv), len(bv)
+    TP = nf - np.searchsorted(fv, grid, side='left')               # in-fold falls flagged
+    FP = nb - np.searchsorted(bv, grid, side='left')               # normal blocks flagged
+    n  = nf + nb
+    acc = (TP + (nb - FP)) / n if n else np.zeros(len(grid), dtype=float)
+    return acc, TP, FP
+
+
+def alofo_calibrate(fF, bv, in_fold_gts):
+    """The LOFO-Accuracy analogue of lofo_calibrate. Instead of the left edge of the FP<=budget plateau,
+    return the _THR_GRID threshold MAXIMIZING in-fold Accuracy; ties -> the LARGER threshold (the same
+    conservative / FP-headroom preference that lofo_calibrate's plateau edge encodes). Never infeasible
+    (Accuracy is always defined), so -- unlike lofo_calibrate -- no config is ever dropped from a fold.
+    Returns (T, acc, tp, fp)."""
+    acc, TP, FP = _alofo_acc_grid(fF, bv, in_fold_gts)
+    t = max(range(len(_THR_GRID)), key=lambda i: (float(acc[i]), float(_THR_GRID[i])))
+    return float(_THR_GRID[t]), float(acc[t]), int(TP[t]), int(FP[t])
+
+
+def alofo_select(prepped_by_knob, in_fold_gts, calc):
+    """In-fold-best (cfg_with_thr, scored, acc, tp, fp): max by (ACC, mean_lead, thr, -total_scale).
+    Structurally identical to lofo_select -- the ONLY changes are the first key element (TPR -> Accuracy)
+    and the absence of the `infeasible` skip. `_tpr_lead` (LOFO cell) is reused verbatim for the lead."""
+    best_key, best = None, None
+    for cfg, scored, fF, bv in prepped_by_knob:
+        T, acc, tp, fp = alofo_calibrate(fF, bv, in_fold_gts)
+        _, lead, _ = _tpr_lead(scored, T, in_fold_gts, calc)
+        tot = cfg.get('scale', 0.0) + cfg.get('scale_accel', 0.0) + cfg.get('scale_clf', 0.0)
+        key = (acc, lead, T, -tot)
+        if best_key is None or key > best_key:
+            best_key, best = key, (dict(cfg, anomaly_thr=round(T, 1)), scored, acc, tp, fp)
+    return best
+
+
+def _alofo_prep(method, calc):
+    """Per-knob precompute: scored (the expensive detect_falls pass) + (fF, bv) flags. Mirrors the LOFO
+    cell's `scored_by_knob = [(cfg, lofo_scores(cfg, calc)) for cfg in knobs]`, with the flags folded in."""
+    prepped = []
+    for cfg in lofo_knob_grid(method):                             # SAME grid as LOFO
+        sc = lofo_scores(cfg, calc)                                # SAME detect_falls(return_scores) pass
+        fF, bv = alofo_flags(sc, calc)
+        prepped.append((cfg, sc, fF, bv))
+    return prepped
+
+
+def run_alofo(method, gap=LOFO_GAP, fold_gts=None, verbose=True):
+    """Leave-One-Fall-Out over `fold_gts` (default all 50), selecting by ACCURACY. Select on the other
+    falls, score the held-out one. Mirrors run_lofo exactly, INCLUDING the held-out scoring path
+    (find_tpfpfn greedy match against the FULL GT list), so oof_tpr is directly comparable to run_lofo's.
+    NOTE the deliberate asymmetry, inherited from LOFO: SELECTION uses the causal window-max flag (needed
+    for a confusion matrix), while HELD-OUT SCORING uses find_tpfpfn's greedy cluster match.
+    Returns run_lofo's dict shape with `budget` replaced by `objective='accuracy'`, plus per-fold
+    sel_acc / sel_tp / sel_fp (the winning config's IN-FOLD selection numbers)."""
+    calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+    allg = sorted(int(f) for f in gt_start_falls)
+    assert len(set(allg)) == len(allg), "duplicate hit-ground frames; per_fall keying unsafe"
+    fg = sorted(int(f) for f in (fold_gts if fold_gts is not None else allg))
+    prepped = _alofo_prep(method, calc)
+    if verbose:
+        print(f"[run_alofo] {canonical_method(method)}: {len(prepped)} knob-combos x {len(fg)} folds "
+              f"(gap={gap}, objective=ACCURACY over {len(fg) - 1} in-fold falls + {ALOFO_NB} normal blocks)")
+    fold_winners, caught, leads = [], [], []
+    sel_acc, sel_tp, sel_fp = [], [], []
+    per_fall = {}      # Fk -> {'caught': bool, 'lead': float_or_nan}; lets methods be paired by fall id
+    for i, Fk in enumerate(fg):
+        in_fold = [g for g in fg if g != Fk]
+        sel = alofo_select(prepped, in_fold, calc)
+        if sel is None:                     # empty knob grid (degenerate); mirrors run_lofo's guard
+            fold_winners.append(None); caught.append(0)
+            sel_acc.append(float('nan')); sel_tp.append(0); sel_fp.append(0)
+            per_fall[Fk] = {'caught': False, 'lead': float('nan')}
+            continue
+        cfg_k, scored_k, acc_k, tp_k, fp_k = sel
+        sel_acc.append(acc_k); sel_tp.append(tp_k); sel_fp.append(fp_k)
+        dets = [d for d, s in scored_k if s >= cfg_k['anomaly_thr']]
+        tp, _, _ = calc.find_tpfpfn(dets, allg, _GPF)              # FULL-GT membership (greedy, no length-1 trap)
+        is_caught = allg.index(Fk) in set(tp)
+        caught.append(1 if is_caught else 0); fold_winners.append(cfg_k)
+        lead_val = float('nan')
+        if is_caught:
+            ok, lead = lead_time_for_fall(dets, Fk, calc)
+            if ok: leads.append(lead); lead_val = lead
+        per_fall[Fk] = {'caught': bool(is_caught), 'lead': lead_val}
+        if verbose and (i + 1) % 10 == 0:
+            print(f"  fold {i + 1}/{len(fg)} done")
+    n = len(fg); ncaught = sum(caught)
+    return dict(method=canonical_method(method), gap=gap, objective='accuracy',
+                oof_tpr=ncaught / n, ncaught=ncaught, n=n, wilson=_wilson(ncaught, n),
+                fold_winners=fold_winners, leads=leads, per_fall=per_fall,
+                sel_acc=sel_acc, sel_tp=sel_tp, sel_fp=sel_fp)
+
+
+print("[A-LOFO §1] selector ready (alofo_flags, _alofo_acc_grid, alofo_calibrate, alofo_select, run_alofo). "
+      "Objective = ACCURACY; folding = leave-one-fall-out, identical to the LOFO cell.")
+
+
+# ----------------------------------------------------------------------------
+
+# Cell 40
+# ===== SECTION (A-LOFO §2): self cross-check + all-50 OOF cache — MIRRORS the LOFO self-cross-check cell — prereqs: A-LOFO §1 =====
+# The LOFO cell's cross-check asserts that `return_scores` filtering EXACTLY equals detect_falls(threshold=T)
+# on REAL data, then defines the shared all-50 cache. This mirror does BOTH, and adds the checks that are
+# specific to the Accuracy machinery (the LOFO path has no confusion matrix, so it cannot have these):
+#   C1  return_scores parity -- same invariant as the LOFO cell, re-asserted on the accuracy path's knobs.
+#   C2  FLAG parity: alofo_flags' per-fall / per-block window maxima must reproduce a NAIVE recount from the
+#       thresholded detection list (the vectorized searchsorted counting is the whole basis of selection).
+#   C3  ACC parity: the vectorized _alofo_acc_grid must equal a scalar (TP+TN)/N recount at sampled thresholds.
+#   C4  CALIBRATE optimality: alofo_calibrate must return the true argmax of the Accuracy grid, and on ties
+#       the LARGEST such threshold (the documented conservative tie-break).
+#   C5  WINDOW parity: the fall flag window must be exactly lead_time_for_fall's window, so "flagged" and
+#       "has a lead" cannot disagree -- checked against lead_time_for_fall itself on real detections.
+_achk = compute_metric_early_predict(prediction_gap=LOFO_GAP, lower_bound=5)
+_agrid_chk = lofo_knob_grid('velocity_weight+accel_weight+clf_weight')
+_asample = _agrid_chk[::max(1, len(_agrid_chk) // 5)]
+_achk_allg = sorted(int(f) for f in gt_start_falls)
+_n_c1 = _n_c2 = _n_c3 = _n_c4 = _n_c5 = 0
+
+for _cfg in _asample:
+    _sc = lofo_scores(_cfg, _achk)
+    _fF, _bv = alofo_flags(_sc, _achk)
+
+    # C1: return_scores filtering == detect_falls(threshold=T)   [the LOFO cell's invariant, verbatim]
+    for _T in (0.5, 1.0, 2.0, 5.0):
+        _norm, _ = _achk.detect_falls(HVRAE_loss_history, centroidZ_history, _T, **_lofo_kwargs(_cfg))
+        assert set(_norm) == set(d for d, s in _sc if s >= _T), "return_scores divergence on real data!"
+        _n_c1 += 1
+
+    for _T in (0.5, 1.0, 2.0, 5.0):
+        _dets = [d for d, s in _sc if s >= _T]
+        _dset = set(_dets)
+
+        # C2: flag-based membership == naive recount over the thresholded detection list
+        _lo_c, _hi_c = _achk.lower_bound, _achk.prediction_gap
+        for _F in _achk_allg:
+            _naive = any((_F - _lo_c) <= d <= (_F - _hi_c) for d in _dset)
+            assert (_fF[int(_F)] >= _T) == _naive, \
+                f"fall-flag divergence at F={_F}, T={_T}: flag={_fF[int(_F)]} naive={_naive}"
+            _n_c2 += 1
+        _naive_fp = sum(1 for g in _alofo_normal_gids
+                        if any(_alofo_lo[g] <= d <= _alofo_hi[g] for d in _dset))
+        _ti = int(np.argmin(np.abs(_THR_GRID - _T)))
+        _acc_v, _TP_v, _FP_v = _alofo_acc_grid(_fF, _bv, _achk_allg)
+        assert int(_FP_v[_ti]) == _naive_fp, \
+            f"block-FP divergence at T={_T}: vectorized={_FP_v[_ti]} naive={_naive_fp}"
+        _n_c2 += 1
+
+        # C3: vectorized Accuracy == scalar (TP+TN)/N recount
+        _tp_n = sum(1 for _F in _achk_allg if _fF[int(_F)] >= float(_THR_GRID[_ti]))
+        _fp_n = int((_bv >= float(_THR_GRID[_ti])).sum())
+        _N = len(_achk_allg) + len(_bv)
+        _acc_n = (_tp_n + (len(_bv) - _fp_n)) / _N
+        assert abs(float(_acc_v[_ti]) - _acc_n) < 1e-12, \
+            f"Accuracy divergence at T={_THR_GRID[_ti]}: vec={_acc_v[_ti]} scalar={_acc_n}"
+        assert int(_TP_v[_ti]) == _tp_n and int(_FP_v[_ti]) == _fp_n
+        _n_c3 += 1
+
+        # C5: the fall flag window == lead_time_for_fall's window (flagged <=> has a finite lead)
+        for _F in _achk_allg:
+            _ok, _ld = lead_time_for_fall(_dets, int(_F), _achk)
+            assert _ok == (_fF[int(_F)] >= _T), \
+                f"flag/lead window mismatch at F={_F}, T={_T}: flag={_fF[int(_F)] >= _T} lead_ok={_ok}"
+            _n_c5 += 1
+
+    # C4: alofo_calibrate returns the TRUE argmax, with the larger-threshold tie-break
+    for _hold in (None, _achk_allg[0], _achk_allg[len(_achk_allg) // 2], _achk_allg[-1]):
+        _infold = [g for g in _achk_allg if g != _hold]
+        _T_sel, _acc_sel, _tp_sel, _fp_sel = alofo_calibrate(_fF, _bv, _infold)
+        _accs, _, _ = _alofo_acc_grid(_fF, _bv, _infold)
+        _best = float(np.max(_accs))
+        assert abs(_acc_sel - _best) < 1e-12, f"calibrate not argmax: got {_acc_sel}, best {_best}"
+        _ties = [float(_THR_GRID[i]) for i in range(len(_THR_GRID)) if abs(float(_accs[i]) - _best) < 1e-12]
+        assert abs(_T_sel - max(_ties)) < 1e-12, \
+            f"calibrate tie-break must pick the LARGEST tied thr: got {_T_sel}, expected {max(_ties)}"
+        _n_c4 += 1
+
+print(f"[A-LOFO §2] cross-checks PASSED on real data over {len(_asample)} knob configs:")
+print(f"    C1 return_scores parity      : {_n_c1:5d} assertions")
+print(f"    C2 flag vs naive recount     : {_n_c2:5d} assertions")
+print(f"    C3 vectorized-Accuracy parity: {_n_c3:5d} assertions")
+print(f"    C4 calibrate argmax+tiebreak : {_n_c4:5d} assertions")
+print(f"    C5 flag window == lead window: {_n_c5:5d} assertions")
+
+
+# --- all-50 OOF cache (the LOFO-acc analogue of LOFO_CACHE; SEPARATE dict, no key collision, so the
+# --- FP-budget and Accuracy paths never overwrite each other's cached runs) ---
+ALOFO_CACHE = {}   # (canonical_method, gap) -> run_alofo result (carries per_fall)
+
+def alofo_cached(method, gap=LOFO_GAP, verbose=True):
+    """run_alofo over ALL 50 falls once per (method, gap); cache by canonical method.
+    Mirrors lofo_cached (which also keys on budget -- there is no budget here)."""
+    key = (canonical_method(method), gap)
+    if key not in ALOFO_CACHE:
+        res = run_alofo(method, gap=gap, fold_gts=None, verbose=verbose)
+        assert 'per_fall' in res, "run_alofo must return per_fall (per-fall OOF records)"
+        ALOFO_CACHE[key] = res
+    return ALOFO_CACHE[key]
+
+print("[A-LOFO §2] toolkit ready (cross-checks passed on real data). "
+      "Run run_alofo(method) / alofo_cached(method) from the shipping & comparison cells.")
+
+
+# ----------------------------------------------------------------------------
+
+# Cell 41
+# ===== SECTION (A-LOFO §3): LOFO-ACCURACY shipping functions — MIRRORS the LOFO shipping cell — prereqs: A-LOFO §2 =====
+# NO DEV/TEST split: run leave-one-fall-out over ALL 50 falls (each scored by a config chosen on the other
+# 49 -- leakage-free), then SHIP the MODE of the per-fold winning configs, with its anomaly threshold
+# RE-CALIBRATED BY MAX-ACCURACY on all 50 (where the LOFO cell re-calibrates to budget B). The reported
+# HEADLINE is the all-50 OOF-TPR + Wilson CI (NOT the shipped config's in-sample TPR -- "shipping a config
+# != reporting performance", evaluation_protocol.md §3). Prints every fold's winning config (eyeball
+# selection stability) + the vote-count cluster diagnostic, exactly as the LOFO shipping cell does.
+#
+# REUSED VERBATIM from the LOFO shipping cell (identical semantics, so they are NOT re-implemented):
+#   snap_to_grid, _knob_only, _canon_knob, aggregate_mode  -- MODE-of-fold-winners aggregation
+#   print_fold_winners, print_cluster_diagnostic           -- they read only res/per_fall/votes/ship_cfg
+# Only `lofo_ship` -> `alofo_ship` and `report_ship` -> `report_ship_alofo` need Accuracy-specific versions.
+import collections
+
+def alofo_ship(method, gap=LOFO_GAP, verbose=True):
+    """All-50 OOF (cached); ship the MODE knob config with its threshold re-calibrated by MAXIMIZING
+    Accuracy on all 50 falls + all blocks. Mirrors lofo_ship (which re-calibrates to budget B on all 50);
+    reuses the LOFO cell's aggregate_mode verbatim. Also returns the shipped config's all-50 cells.
+    Note there is no `infeasible` flag: max-Accuracy always yields a threshold (no budget to miss)."""
+    calc = compute_metric_early_predict(prediction_gap=gap, lower_bound=5)
+    allg = sorted(int(f) for f in gt_start_falls)
+    res = alofo_cached(method, gap=gap, verbose=verbose)            # all 50; shared ALOFO_CACHE
+    mode_knob, votes = aggregate_mode(res['fold_winners'])          # LOFO cell, reused verbatim
+    fF, bv = alofo_flags(lofo_scores(mode_knob, calc), calc)
+    thr, acc, tp, fp = alofo_calibrate(fF, bv, allg)                # re-calibrate on ALL 50
+    ship_cfg = dict(mode_knob, anomaly_thr=round(thr, 1))
+    return dict(method=canonical_method(method), res=res, ship_cfg=ship_cfg, votes=votes,
+                ship_acc=acc, ship_tp=tp, ship_fp=fp)
+
+
+def report_ship_alofo(ship):
+    """Mirror of report_ship, with the FP-budget line replaced by the Accuracy line. Reuses the LOFO cell's
+    print_fold_winners / print_cluster_diagnostic verbatim (they read only res/per_fall/votes/ship_cfg)."""
+    d = ship['res']
+    print(f"\n################  A-LOFO SHIP  [{ship['method']}]  gap={d['gap']}  "
+          f"objective=ACCURACY  ################")
+    print(f"  all-50 OOF-TPR (HEADLINE) = {d['oof_tpr']:.3f}  ({d['ncaught']}/{d['n']})  "
+          f"Wilson95% [{d['wilson'][0]:.3f},{d['wilson'][1]:.3f}]   "
+          f"lead(frames) n={len(d['leads'])} counts={dict(collections.Counter(d['leads']))}")
+    _sa = [a for a in d['sel_acc'] if np.isfinite(a)]
+    if _sa:
+        print(f"  in-fold SELECTION Accuracy across folds: mean={np.mean(_sa):.4f} "
+              f"min={np.min(_sa):.4f} max={np.max(_sa):.4f}  "
+              f"(over {d['n'] - 1} falls + {ALOFO_NB} blocks; ~const+(TP-FP)/N => a (TP-FP) proxy)")
+        print(f"  in-fold SELECTION cells across folds:    TP mean={np.mean(d['sel_tp']):.1f}  "
+              f"block-FP mean={np.mean(d['sel_fp']):.1f}  (TP-FP) mean="
+              f"{np.mean(np.array(d['sel_tp']) - np.array(d['sel_fp'])):.1f}")
+    print(f"  SHIPPED (mode) cfg = {ship['ship_cfg']}")
+    print(f"  shipped cfg on ALL 50 @ its thr: Acc={ship['ship_acc']:.4f}  "
+          f"TP={ship['ship_tp']}/{d['n']}  block-FP={ship['ship_fp']}/{ALOFO_NB}  "
+          f"(TP-FP)={ship['ship_tp'] - ship['ship_fp']}   [IN-SAMPLE -- diagnostic only]")
+    print("  (Shipped = MODE of the per-fold winners, threshold re-calibrated by max-Accuracy on all 50;")
+    print("   the HEADLINE is the all-50 OOF-LOFO TPR, NOT the shipped config's in-sample numbers.)")
+    print_fold_winners(ship)                                        # LOFO cell, reused verbatim
+    print_cluster_diagnostic(ship)                                  # LOFO cell, reused verbatim
+
+
+def alofo_shipped_cfg(method):
+    """Mirror of lofo_shipped_cfg (defined in the LOFO head-to-head cell)."""
+    return ALOFO_SHIP[method]['ship_cfg']
+
+
+print("[A-LOFO §3] shipping ready (alofo_ship, report_ship_alofo, alofo_shipped_cfg). "
+      "Reuses aggregate_mode / print_fold_winners / print_cluster_diagnostic from the LOFO shipping cell.")
+
+
+# ----------------------------------------------------------------------------
+
+# Cell 42
+# ===== SECTION (A-LOFO §4): run the Accuracy LOFO + report — MIRRORS the LOFO "LOFO_SHIP = {} ..." run cell — prereqs: A-LOFO §3 =====
+# Same roster (LOFO_METHODS) and same loop shape as the LOFO run cell, so the two paths are compared on an
+# identical method set. Populates ALOFO_SHIP (the ALOFO_CACHE-backed analogue of LOFO_SHIP).
+# COST NOTE: identical to the LOFO run -- the knob grid is the same, plus one cheap alofo_flags pass per
+# knob. The triple velocity_weight+accel_weight+clf_weight dominates (~1875 knob-combos x 50 folds).
+ALOFO_SHIP = {}
+for _m in LOFO_METHODS:                                            # SAME roster as the LOFO run cell
+    ALOFO_SHIP[_m] = alofo_ship(_m, verbose=True)
+    report_ship_alofo(ALOFO_SHIP[_m])
+
+
+# ----------------------------------------------------------------------------
+
+# Cell 43
+# ===== SECTION (A-LOFO §5): head-to-head comparison + diagrams — MIRRORS the LOFO head-to-head cell — prereqs: A-LOFO §4 =====
+# Each method's A-LOFO-SHIPPED config (gap=2) evaluated over all 50 DS2 falls, compared head-to-head vs the
+# velocity_weight baseline (which falls each catches; FP; disagreement sets), then the SAME TWO DIAGRAMS the
+# LOFO head-to-head cell renders (report_tpfn -> per-fall caught/missed windows; report_fp -> FP-cluster
+# windows), reusing compare_pair / report_tpfn / report_fp verbatim.
+# NOTE: per-method TP/FP/FN HERE are IN-SAMPLE over all 50 (diagnostic only); the honest generalization
+# number is the all-50 OOF-TPR printed by A-LOFO §4.
+# PARITY NOTE: the LOFO original is PARKED (commented out) in the notebook; this mirror is ACTIVE so the
+# Accuracy path actually produces the comparison + diagrams. To compare like-for-like, uncomment the LOFO
+# head-to-head cell -- both then use the same helpers on their own shipped configs.
+# GLOBAL SIDE EFFECT (inherited from the original, which does the same): run_config reads the global `calc`
+# and report_tpfn reads the global `prediction_gap`, so both are (re)set here to the LOFO gap.
+calc = compute_metric_early_predict(prediction_gap=LOFO_GAP, lower_bound=5)   # global, used by run_config
+prediction_gap = LOFO_GAP                                                    # global, used by report_tpfn
+
+def _as_top_alofo(cfg):
+    """Wrap a single shipped cfg into compare_pair's {'F1':[cfg],'F2':[cfg]} structure (F1==F2 here)."""
+    return {'F1': [cfg], 'F2': [cfg]}
+
+_aallg = sorted(int(f) for f in gt_start_falls)
+print("=" * 90)
+print(f"A-LOFO SHIPPED configs -- head-to-head (gap={LOFO_GAP}, objective=ACCURACY). Per-method TP/FP/FN are")
+print("IN-SAMPLE over all 50 (diagnostic); the honest number is the all-50 OOF-TPR from A-LOFO §4.")
+print("=" * 90)
+_alofo_summary = {}
+for m in LOFO_METHODS:
+    cfg = alofo_shipped_cfg(m)
+    dets, tp, fp, fn = run_config(HVRAE_loss_history, cfg)
+    caught = set(int(_aallg[t]) for t in tp)
+    _alofo_summary[m] = dict(cfg=cfg, caught=caught, tp=len(tp), fp=len(fp), fn=len(fn))
+    print(f"\n[{m}]  TP={len(tp):2d}  FP={len(fp):2d}  FN={len(fn):2d}   "
+          f"(all-50 OOF-TPR={ALOFO_SHIP[m]['res']['oof_tpr']:.3f}, ship=mode)\n   cfg={cfg}")
+
+_ABASE = 'velocity_weight'
+print("\n" + "-" * 90)
+print(f"Disagreements vs baseline [{_ABASE}] (falls caught by exactly one):")
+for m in LOFO_METHODS:
+    if m == _ABASE:
+        continue
+    base_only = sorted(_alofo_summary[_ABASE]['caught'] - _alofo_summary[m]['caught'])
+    meth_only = sorted(_alofo_summary[m]['caught'] - _alofo_summary[_ABASE]['caught'])
+    print(f"  {_ABASE}  vs  {m}:")
+    print(f"      base-only (base catches, other misses): {base_only}")
+    print(f"      {m}-only (other catches, base misses):   {meth_only}")
+
+# Visual head-to-head (baseline vs the full triple) reusing the existing report_tpfn / report_fp plots --
+# the SAME two diagrams the LOFO head-to-head cell renders. Guarded so a plotting-backend issue can't break
+# the text comparison above.
+try:
+    _aother = 'velocity_weight+accel_weight+clf_weight'
+    if _aother in ALOFO_SHIP:
+        _ares = compare_pair(_ABASE, _as_top_alofo(alofo_shipped_cfg(_ABASE)), None,
+                             _aother, _as_top_alofo(alofo_shipped_cfg(_aother)), None)
+        report_tpfn(_ares, _ABASE, None, 'green', _aother, None, 'purple')
+        report_fp(_ares, _ABASE, None, 'green', _aother, None, 'purple')
+except Exception as _e:
+    print(f"\n[plot skipped: {type(_e).__name__}: {_e}]  (text comparison above is unaffected)")
+
+
+# ----------------------------------------------------------------------------
+
+# Cell 44
+# ===== SECTION (A-LOFO §6): two-metric OOF comparison toolkit — MIRRORS §26 (oof_compare_toolkit) — prereqs: A-LOFO §2 =====
+# The Accuracy-objective mirror of the §26 toolkit: ranks the composable token methods with the two
+# CO-PRIMARY metrics from evaluation_protocol.md, all at ONE operating point fixed in advance:
+#   Metric 1  Sensitivity -- OOF leave-one-fall-out catch rate (run_alofo), single-method Wilson CI
+#             (_wilson), PAIRED-bootstrap dTPR CI for A/B (one resample of the falls applied to BOTH;
+#             CI excludes 0 => significant).  [evaluation_protocol.md §4]
+#   Metric 2  Earliness @ the matched operating point -- median lead, compared PAIRED on the intersection
+#             of falls BOTH methods catch, via Wilcoxon signed-rank + paired-bootstrap median-dlead CI. [§5]
+# Dominance only if A is >= B on BOTH axes within CIs; otherwise a trade-off is surfaced (§6). Every number
+# is out-of-fold -- the in-sample TP/FP/FN in A-LOFO §5 are diagnostics only.
+#
+# DIFFERENCE FROM §26 (the only one): the operating point is "anomaly_thr = argmax in-fold Accuracy" instead
+# of "anomaly_thr calibrated to <=B FP clusters". So there is NO budget parameter -- ACOMP has no *_BUDGET.
+# The paired-bootstrap / Wilcoxon / verdict logic is reused UNCHANGED (only the *_alofo cache is swapped in),
+# so §6's verdicts are read exactly as §26's.
+# PARITY NOTE: §26 is PARKED in the notebook; this mirror is ACTIVE so the Accuracy path produces numbers.
+from scipy.stats import wilcoxon
+
+# --- design choices FIXED IN ADVANCE (evaluation_protocol.md §0/§2.1); set here, never per comparison ---
+ACOMP_GAP       = LOFO_GAP   # prediction_gap (frames) -- the shipped LOFO gap (same as §26's COMP_GAP)
+ACOMP_NBOOT     = 2000       # bootstrap replicates
+ACOMP_SEED      = 0          # RNG seed so every CI reproduces exactly
+ACOMP_MIN_PAIRS = 6          # min intersection size to trust a Wilcoxon p / count the lead axis in the verdict
+ACOMP_FRAME_DT  = 0.1        # s per frame (10 fps): lead frames -> seconds
+
+# Distinct methods to characterize (each run through A-LOFO ONCE, cached). accel_gate intentionally excluded.
+ACOMPARE_METHODS = [
+    'drop',
+    'velocity_weight',
+    'velocity_weight+accel_extrapolation',
+    'velocity_weight+accel_weight',
+    'velocity_weight+clf_weight',
+    'velocity_weight+accel_weight+clf_weight',
+    'accel_weight',
+    'clf_weight',
+]
+# Comparison pairs grouped by question. Each (A, B) asks "is A better than B?".  [same grouping as §26]
+ACOMPARE_PAIRS = [
+    ("Anchor + token marginals (vs velocity_weight)", [
+        ('velocity_weight', 'drop'),
+        ('velocity_weight+accel_weight', 'velocity_weight'),
+        ('velocity_weight+clf_weight', 'velocity_weight'),
+        ('velocity_weight+accel_extrapolation', 'velocity_weight'),
+    ]),
+    ("Standalone weights vs the raw-drop base", [
+        ('accel_weight', 'drop'),
+        ('clf_weight', 'drop'),
+    ]),
+    ("Stacking (the full triple)", [
+        ('velocity_weight+accel_weight+clf_weight', 'velocity_weight+accel_weight'),
+        ('velocity_weight+accel_weight+clf_weight', 'velocity_weight+clf_weight'),
+        ('velocity_weight+accel_weight+clf_weight', 'velocity_weight'),
+    ]),
+    ("Cross-channel", [
+        ('velocity_weight+accel_weight', 'velocity_weight+clf_weight'),
+        ('velocity_weight+accel_extrapolation', 'velocity_weight+accel_weight'),
+    ]),
+]
+# Methods to skip on a slow session (drops the method AND any pair using it). The triple's grid is
+# ~1875 knob-combos x 50 folds (~25x bare velocity_weight). e.g. {'velocity_weight+accel_weight+clf_weight'}.
+ACOMPARE_SKIP = set()
+
+# ALOFO_CACHE + alofo_cached live in A-LOFO §2 (shared with the shipping cell so the heavy run computes
+# once). Do NOT re-init ALOFO_CACHE here -- it would wipe A-LOFO §4's cached results.
+
+def _apct_ci(samples, lo=2.5, hi=97.5):
+    return (float(np.percentile(samples, lo)), float(np.percentile(samples, hi)))
+
+def apaired_delta_tpr(rA, rB, n_boot=ACOMP_NBOOT, seed=ACOMP_SEED):
+    """Metric 1 (A/B): paired-bootstrap CI on dTPR = TPR_A - TPR_B over ALL falls (a miss is a real 0).
+    One resample of the falls applied to BOTH methods per replicate (evaluation_protocol.md §4).
+    Mirrors §26's paired_delta_tpr; the budget assert becomes an OBJECTIVE assert."""
+    assert rA['gap'] == rB['gap'], "compare at the SAME gap"
+    assert rA.get('objective') == rB.get('objective') == 'accuracy', \
+        "this toolkit compares two ACCURACY-objective runs (use A-LOFO §8 to cross objectives)"
+    assert set(rA['per_fall']) == set(rB['per_fall']), "dTPR needs both methods scored on the same fall set"
+    keys = sorted(rA['per_fall'])
+    cA = np.array([1.0 if rA['per_fall'][k]['caught'] else 0.0 for k in keys])
+    cB = np.array([1.0 if rB['per_fall'][k]['caught'] else 0.0 for k in keys])
+    n = len(keys)
+    rng = np.random.default_rng(seed)
+    boot = np.empty(n_boot)
+    for b in range(n_boot):
+        idx = rng.integers(0, n, n)                 # ONE resample -> both methods
+        boot[b] = cA[idx].mean() - cB[idx].mean()
+    return dict(dtpr=float(cA.mean() - cB.mean()), ci=_apct_ci(boot), n=n)
+
+def apaired_lead(rA, rB, n_boot=ACOMP_NBOOT, seed=ACOMP_SEED, min_pairs=ACOMP_MIN_PAIRS):
+    """Metric 2 (A/B): on the intersection of falls BOTH catch (finite leads), d = lead_A - lead_B (frames;
+    +ve => A earlier). Wilcoxon signed-rank p + paired-bootstrap CI on the median d (§5).
+    Mirrors §26's paired_lead verbatim."""
+    pf_a, pf_b = rA['per_fall'], rB['per_fall']
+    keys = sorted(k for k in pf_a
+                  if pf_a[k]['caught'] and pf_b[k]['caught']
+                  and np.isfinite(pf_a[k]['lead']) and np.isfinite(pf_b[k]['lead']))
+    d = np.array([pf_a[k]['lead'] - pf_b[k]['lead'] for k in keys], dtype=float)
+    n = len(d)
+    if n == 0:
+        return dict(med=float('nan'), ci=(float('nan'), float('nan')), p=float('nan'), n=0)
+    med = float(np.median(d))
+    if n < min_pairs:                       # too few pairs for a meaningful p; the CI is the finding
+        p = float('nan')
+    elif np.allclose(d, 0.0):               # no difference -> Wilcoxon undefined
+        p = 1.0
+    else:
+        try:
+            p = float(wilcoxon(d, zero_method='wilcox', alternative='two-sided').pvalue)
+        except ValueError:
+            p = float('nan')
+    if n < 2:                               # single pair -> no interval
+        return dict(med=med, ci=(float('nan'), float('nan')), p=p, n=n)
+    rng = np.random.default_rng(seed)
+    boot = np.empty(n_boot)
+    for b in range(n_boot):
+        idx = rng.integers(0, n, n)
+        boot[b] = np.median(d[idx])
+    return dict(med=med, ci=_apct_ci(boot), p=p, n=n)
+
+def _aaxis(ci):
+    """CI sign vs 0: 'A' if strictly >0, 'B' if strictly <0, else 'tie' (contains 0 or nan)."""
+    lo, hi = ci
+    if lo != lo or hi != hi:
+        return 'tie'
+    if lo > 0: return 'A'
+    if hi < 0: return 'B'
+    return 'tie'
+
+def averdict(tpr_axis, lead_axis):
+    """3x3 dominance table (delta = A - B). A dominates iff it wins >=1 axis and is not the loser on the
+    other; opposite wins => trade-off; both tie => inconclusive (evaluation_protocol.md §6)."""
+    pair = (tpr_axis, lead_axis)
+    if pair in {('A', 'A'), ('A', 'tie'), ('tie', 'A')}: return "A dominates (>= on both axes within CIs)"
+    if pair in {('B', 'B'), ('B', 'tie'), ('tie', 'B')}: return "B dominates (>= on both axes within CIs)"
+    if pair in {('A', 'B'), ('B', 'A')}:                 return "TRADE-OFF (one more sensitive, the other earlier)"
+    return "inconclusive (CIs contain 0 on both axes)"
+
+def _aci(ci, fmt='.3f'):
+    return f"[{ci[0]:{fmt}}, {ci[1]:{fmt}}]"
+
+def amethod_headline(method, gap=ACOMP_GAP, verbose=True):
+    """Single-method Metric-1 headline + median lead (OOF only). Mirrors §26's method_headline."""
+    r = alofo_cached(method, gap, verbose=verbose)
+    leads = np.array(r['leads'], dtype=float)
+    mf = float(np.median(leads)) if len(leads) else float('nan')
+    return dict(method=r['method'], oof_tpr=r['oof_tpr'], ncaught=r['ncaught'], n=r['n'],
+                wilson=r['wilson'], med_lead_f=mf, med_lead_s=mf * ACOMP_FRAME_DT, n_lead=len(leads))
+
+def acompare_oof(mA, mB, gap=ACOMP_GAP, n_boot=ACOMP_NBOOT, seed=ACOMP_SEED):
+    """Print the two-metric A/B block (evaluation_protocol.md §6/§7) and return the numbers.
+    A = first method, B = second; +dTPR => A more sensitive, +dlead => A fires earlier.
+    Mirrors §26's compare_oof; the budget line becomes the objective line."""
+    rA = alofo_cached(mA, gap)
+    rB = alofo_cached(mB, gap)
+    dt = apaired_delta_tpr(rA, rB, n_boot, seed)
+    dl = apaired_lead(rA, rB, n_boot, seed)
+    print("=" * 104)
+    print(f"A = {rA['method']}")
+    print(f"B = {rB['method']}        (gap={gap}, objective=ACCURACY, OOF leave-one-fall-out)")
+    print("-" * 104)
+    for tag, r in (('A', rA), ('B', rB)):
+        lead = np.array(r['leads'], float); mf = float(np.median(lead)) if len(lead) else float('nan')
+        print(f"  [{tag}] OOF-TPR={r['oof_tpr']:.3f} ({r['ncaught']}/{r['n']})  Wilson95% {_aci(r['wilson'])}   "
+              f"median lead={mf:.1f} fr ({mf * ACOMP_FRAME_DT:.2f} s, n={len(lead)})")
+    print("-" * 104)
+    sig1 = 'SIGNIFICANT' if _aaxis(dt['ci']) != 'tie' else 'n.s. (CI contains 0)'
+    print(f"  Metric 1  dTPR (A-B) = {dt['dtpr']:+.3f}   paired-bootstrap 95% CI {_aci(dt['ci'])}   {sig1}   [n={dt['n']} falls]")
+    pstr = f"Wilcoxon p={dl['p']:.3f}" if dl['p'] == dl['p'] else "Wilcoxon p=n/a"
+    note = "" if dl['n'] >= ACOMP_MIN_PAIRS else f"  (n<{ACOMP_MIN_PAIRS}: not counted in verdict; CI is the finding)"
+    print(f"  Metric 2  median dlead (A-B) = {dl['med']:+.1f} fr ({dl['med'] * ACOMP_FRAME_DT:+.2f} s)   "
+          f"paired-bootstrap 95% CI {_aci(dl['ci'], '.1f')} fr   {pstr}   [intersection n={dl['n']}]{note}")
+    tpr_axis = _aaxis(dt['ci'])
+    lead_axis = _aaxis(dl['ci']) if dl['n'] >= ACOMP_MIN_PAIRS else 'tie'
+    print(f"  VERDICT: {averdict(tpr_axis, lead_axis)}")
+    print("=" * 104)
+    return dict(A=rA['method'], B=rB['method'], dtpr=dt, dlead=dl, tpr_axis=tpr_axis, lead_axis=lead_axis)
+
+_anpairs = sum(len(p) for _, p in ACOMPARE_PAIRS)
+print("[A-LOFO §6] two-metric OOF toolkit ready (alofo_cached, apaired_delta_tpr, apaired_lead, averdict, "
+      "acompare_oof).")
+print(f"  operating point: objective=ACCURACY (no FP budget), gap={ACOMP_GAP}, seed={ACOMP_SEED}, n_boot={ACOMP_NBOOT}")
+print(f"  {len(ACOMPARE_METHODS)} methods (skip={sorted(ACOMPARE_SKIP) or 'none'}), {_anpairs} comparison pairs.")
+print("  NOTE: the triple velocity_weight+accel_weight+clf_weight is ~25x bare velocity_weight; full roster")
+print("        ~ several minutes on Colab. Add heavy methods to ACOMPARE_SKIP to trim.")
+
+
+# ----------------------------------------------------------------------------
+
+# Cell 45
+# ===== SECTION (A-LOFO §7): OOF single-method headline table + pairwise blocks — MIRRORS §27 (oof_single_method_table) — prereqs: A-LOFO §6 =====
+# Runs each roster method through A-LOFO ONCE (fills ALOFO_CACHE) and prints the evaluation_protocol.md §7
+# reporting template. THESE ARE THE HONEST OUT-OF-FOLD HEADLINE NUMBERS for the Accuracy objective (the
+# in-sample all-50 TP/FP/FN in A-LOFO §5 are diagnostics only). First run is several minutes (the triple
+# dominates cost). Then the §26-style pairwise dominance blocks are printed for every ACOMPARE_PAIRS entry --
+# the piece §26/§27 define but never execute, so the Accuracy path gets the full comparison.
+print("=" * 104)
+print(f"A-LOFO OOF single-method headline  |  objective=ACCURACY (no FP budget), gap={ACOMP_GAP}, seed={ACOMP_SEED}")
+print("  knobs selected leave-one-fall-out; anomaly threshold = argmax in-fold ACCURACY per fold (not swept); "
+      "Wilson = analytic CI of the OOF catch rate.")
+print("=" * 104)
+print(f"  {'method':<42s} {'OOF-TPR':>8s} {'caught':>8s}  {'Wilson 95% CI':>18s}  {'med lead (s)':>14s}")
+print("-" * 104)
+_ahead = {}
+for m in ACOMPARE_METHODS:
+    if m in ACOMPARE_SKIP:
+        print(f"  {m:<42s}   [skipped — in ACOMPARE_SKIP]")
+        continue
+    h = amethod_headline(m, verbose=True)
+    _ahead[canonical_method(m)] = h
+    print(f"  {h['method']:<42s} {h['oof_tpr']:>8.3f} {h['ncaught']:>4d}/{h['n']:<3d}  "
+          f"{_aci(h['wilson']):>18s}  {h['med_lead_s']:>8.2f} (n={h['n_lead']})")
+print("-" * 104)
+print("Honesty conditions (evaluation_protocol.md §7): objective fixed in advance; all knobs out-of-fold;")
+print("threshold selected per fold on TRAIN falls only; RNG seed fixed. At ~50 falls the CI is wide — the CI")
+print("is the finding. CAVEAT: standalone accel_weight / clf_weight ride raw-drop candidates (no velocity")
+print("earliness) => not apples-to-apples with the velocity_weight rows.")
+
+# --- pairwise dominance blocks (the §26 machinery, actually executed) ---
+ALOFO_PAIR_RESULTS = {}
+for _group, _pairs in ACOMPARE_PAIRS:
+    _usable = [(a, b) for a, b in _pairs if a not in ACOMPARE_SKIP and b not in ACOMPARE_SKIP]
+    _dropped = [(a, b) for a, b in _pairs if (a, b) not in _usable]
+    print("\n" + "#" * 104)
+    print(f"###  {_group}   ({len(_usable)} pair(s)"
+          + (f"; {len(_dropped)} skipped: {_dropped}" if _dropped else "") + ")")
+    print("#" * 104)
+    for _a, _b in _usable:
+        ALOFO_PAIR_RESULTS[(canonical_method(_a), canonical_method(_b))] = acompare_oof(_a, _b)
+
+print("\n" + "=" * 104)
+print(f"[A-LOFO §7] {len(ALOFO_PAIR_RESULTS)} pairwise blocks computed "
+      f"(cached in ALOFO_PAIR_RESULTS keyed by (canonical A, canonical B)).")
+_awins = collections.Counter(v['tpr_axis'] for v in ALOFO_PAIR_RESULTS.values())
+print(f"  Metric-1 axis tally across pairs: A-wins={_awins['A']}  B-wins={_awins['B']}  ties={_awins['tie']}")
+print("  A 'tie' on both axes is the expected default at n=50 falls -- read the CIs, not the verdict labels.")
+print("=" * 104)
+
+
+# ----------------------------------------------------------------------------
+
+# Cell 46
+# ===== SECTION (A-LOFO §8): cross-objective comparison — FP-budget LOFO vs ACCURACY LOFO — prereqs: LOFO run cell + A-LOFO §4 (+ §6 for the paired CIs) =====
+# NEW (no original counterpart): the two objectives run over the IDENTICAL leave-one-fall-out folding, the
+# identical knob grid and the identical held-out scoring path, so every difference below is attributable to
+# the selection objective ALONE. Falls are paired by hit-ground frame, so the bootstrap is paired.
+#   A = FP-budget LOFO (LOFO_SHIP):  anomaly_thr := left edge of the FP<=LOFO_BUDGET plateau  [CONSTRAINT]
+#   B = Accuracy  LOFO (ALOFO_SHIP): anomaly_thr := argmax in-fold Accuracy                   [OBJECTIVE]
+# Reuses §6's paired-bootstrap / Wilcoxon machinery (via _xobj_paired, which is apaired_* with the
+# same-objective assert lifted) and the LOFO head-to-head cell's diagrams (compare_pair/report_tpfn/report_fp).
+calc = compute_metric_early_predict(prediction_gap=LOFO_GAP, lower_bound=5)   # global, used by run_config
+prediction_gap = LOFO_GAP                                                    # global, used by report_tpfn
+
+
+def _xobj_paired(rA, rB, n_boot=ACOMP_NBOOT, seed=ACOMP_SEED):
+    """Paired dTPR + dlead between runs of DIFFERENT objectives (same folding, same fall set).
+    Identical math to §6's apaired_delta_tpr / apaired_lead -- only the same-objective assert is lifted."""
+    assert rA['gap'] == rB['gap'], "compare at the SAME gap"
+    assert set(rA['per_fall']) == set(rB['per_fall']), "pairing needs the same fall set"
+    keys = sorted(rA['per_fall'])
+    cA = np.array([1.0 if rA['per_fall'][k]['caught'] else 0.0 for k in keys])
+    cB = np.array([1.0 if rB['per_fall'][k]['caught'] else 0.0 for k in keys])
+    n = len(keys)
+    rng = np.random.default_rng(seed)
+    boot = np.empty(n_boot)
+    for b in range(n_boot):
+        idx = rng.integers(0, n, n)                  # ONE resample -> both objectives
+        boot[b] = cA[idx].mean() - cB[idx].mean()
+    dt = dict(dtpr=float(cA.mean() - cB.mean()), ci=_apct_ci(boot), n=n)
+    pf_a, pf_b = rA['per_fall'], rB['per_fall']
+    ik = sorted(k for k in pf_a
+                if pf_a[k]['caught'] and pf_b[k]['caught']
+                and np.isfinite(pf_a[k]['lead']) and np.isfinite(pf_b[k]['lead']))
+    d = np.array([pf_a[k]['lead'] - pf_b[k]['lead'] for k in ik], dtype=float)
+    if len(d) == 0:
+        dl = dict(med=float('nan'), ci=(float('nan'), float('nan')), p=float('nan'), n=0)
+    else:
+        med = float(np.median(d))
+        if len(d) < ACOMP_MIN_PAIRS:      p = float('nan')
+        elif np.allclose(d, 0.0):         p = 1.0
+        else:
+            try:    p = float(wilcoxon(d, zero_method='wilcox', alternative='two-sided').pvalue)
+            except ValueError: p = float('nan')
+        if len(d) < 2:
+            dl = dict(med=med, ci=(float('nan'), float('nan')), p=p, n=len(d))
+        else:
+            rng2 = np.random.default_rng(seed)
+            bt = np.empty(n_boot)
+            for b in range(n_boot):
+                bt[b] = np.median(d[rng2.integers(0, len(d), len(d))])
+            dl = dict(med=med, ci=_apct_ci(bt), p=p, n=len(d))
+    return dt, dl
+
+
+print("=" * 118)
+print(f"A-LOFO §8  cross-objective comparison  |  gap={LOFO_GAP}; IDENTICAL leave-one-fall-out folding, knob grid")
+print(f"  A = FP-budget LOFO : thr := left edge of FP<={LOFO_BUDGET} plateau; winner by (TPR, lead, thr, -scale)")
+print("  B = Accuracy  LOFO : thr := argmax Accuracy;                      winner by (ACC, lead, thr, -scale)")
+print("=" * 118)
+print(f"  {'method':<40s} {'A TPR':>7s} {'B TPR':>7s} {'dTPR':>7s} {'dTPR 95% CI':>18s} "
+      f"{'A lead':>7s} {'B lead':>7s} {'agree':>7s}")
+print("-" * 118)
+ALOFO_XOBJ = {}
+for _m in LOFO_METHODS:
+    _ra, _rb = LOFO_SHIP[_m]['res'], ALOFO_SHIP[_m]['res']
+    _dt, _dl = _xobj_paired(_ra, _rb)
+    _la = np.median(_ra['leads']) if _ra['leads'] else float('nan')
+    _lb = np.median(_rb['leads']) if _rb['leads'] else float('nan')
+    _same = sum(1 for F in _ra['per_fall']
+                if _ra['per_fall'][F]['caught'] == _rb['per_fall'][F]['caught'])
+    ALOFO_XOBJ[_m] = dict(dtpr=_dt, dlead=_dl, agree=_same, n=_ra['n'])
+    print(f"  {_m:<40s} {_ra['oof_tpr']:>7.3f} {_rb['oof_tpr']:>7.3f} {_dt['dtpr']:>+7.3f} "
+          f"{_aci(_dt['ci']):>18s} {_la:>7.1f} {_lb:>7.1f} {_same:>4d}/{_ra['n']:<2d}")
+print("-" * 118)
+print("Both TPR columns are OOF over the SAME 50 leave-one-fall-out folds => directly comparable; dTPR = A-B")
+print("  with a PAIRED bootstrap CI (CI excluding 0 => the objective change moved sensitivity significantly).")
+print("  'agree' = falls on which the two objectives make the same caught/missed call.")
+print("  B trades the hard FP<=3 wall for a soft (TP-FP) penalty, so it generally catches more falls at more")
+print("  false alarms -- ALWAYS read it against the shipped block-FP printed in A-LOFO §4.")
+
+# --- per-method detail blocks: full two-metric readout + shipped configs side by side ---
+for _m in LOFO_METHODS:
+    _x = ALOFO_XOBJ[_m]
+    _dt, _dl = _x['dtpr'], _x['dlead']
+    print("\n" + "=" * 118)
+    print(f"[{_m}]   A = FP-budget LOFO   vs   B = Accuracy LOFO   (paired on {_x['n']} falls)")
+    print("-" * 118)
+    print(f"  A shipped cfg = {LOFO_SHIP[_m]['ship_cfg']}")
+    print(f"  B shipped cfg = {ALOFO_SHIP[_m]['ship_cfg']}")
+    print(f"  B shipped on all 50: Acc={ALOFO_SHIP[_m]['ship_acc']:.4f}  TP={ALOFO_SHIP[_m]['ship_tp']}  "
+          f"block-FP={ALOFO_SHIP[_m]['ship_fp']}/{ALOFO_NB}  (TP-FP)="
+          f"{ALOFO_SHIP[_m]['ship_tp'] - ALOFO_SHIP[_m]['ship_fp']}")
+    _sig = 'SIGNIFICANT' if _aaxis(_dt['ci']) != 'tie' else 'n.s. (CI contains 0)'
+    print(f"  Metric 1  dTPR (A-B) = {_dt['dtpr']:+.3f}   paired-bootstrap 95% CI {_aci(_dt['ci'])}   {_sig}")
+    _ps = f"Wilcoxon p={_dl['p']:.3f}" if _dl['p'] == _dl['p'] else "Wilcoxon p=n/a"
+    _nt = "" if _dl['n'] >= ACOMP_MIN_PAIRS else f"  (n<{ACOMP_MIN_PAIRS}: CI is the finding)"
+    print(f"  Metric 2  median dlead (A-B) = {_dl['med']:+.1f} fr "
+          f"({_dl['med'] * ACOMP_FRAME_DT:+.2f} s)   95% CI {_aci(_dl['ci'], '.1f')} fr   {_ps}   "
+          f"[intersection n={_dl['n']}]{_nt}")
+    _ta = _aaxis(_dt['ci'])
+    _la2 = _aaxis(_dl['ci']) if _dl['n'] >= ACOMP_MIN_PAIRS else 'tie'
+    print(f"  VERDICT: {averdict(_ta, _la2)}")
+    _ao = sorted(F for F in LOFO_SHIP[_m]['res']['per_fall']
+                 if LOFO_SHIP[_m]['res']['per_fall'][F]['caught']
+                 and not ALOFO_SHIP[_m]['res']['per_fall'][F]['caught'])
+    _bo = sorted(F for F in LOFO_SHIP[_m]['res']['per_fall']
+                 if ALOFO_SHIP[_m]['res']['per_fall'][F]['caught']
+                 and not LOFO_SHIP[_m]['res']['per_fall'][F]['caught'])
+    print(f"  OOF disagreements: A-only (budget catches, accuracy misses) n={len(_ao)} -> {_ao}")
+    print(f"                     B-only (accuracy catches, budget misses) n={len(_bo)} -> {_bo}")
+print("=" * 118)
+
+# --- the SAME two diagrams the LOFO head-to-head cell renders, now across OBJECTIVES for the baseline
+# --- method: which falls / FP clusters each objective's shipped config catches. Guarded like the original.
+try:
+    _xm = 'velocity_weight'
+    if _xm in LOFO_SHIP and _xm in ALOFO_SHIP:
+        _xres = compare_pair(f'budgetLOFO[{_xm}]', _as_top_alofo(LOFO_SHIP[_xm]['ship_cfg']), None,
+                             f'accLOFO[{_xm}]',    _as_top_alofo(ALOFO_SHIP[_xm]['ship_cfg']), None)
+        report_tpfn(_xres, f'budgetLOFO[{_xm}]', None, 'green', f'accLOFO[{_xm}]', None, 'purple')
+        report_fp(_xres, f'budgetLOFO[{_xm}]', None, 'green', f'accLOFO[{_xm}]', None, 'purple')
+except Exception as _e:
+    print(f"\n[plot skipped: {type(_e).__name__}: {_e}]  (text comparison above is unaffected)")
+
+print("\n[A-LOFO §8] cross-objective comparison done (ALOFO_XOBJ keyed by method).")
+print("  The 8-stage Accuracy mirror is complete: §1 selector, §2 cross-check+cache, §3 shipping, §4 run,")
+print("  §5 head-to-head+diagrams, §6 two-metric toolkit, §7 headline table+pairwise blocks, §8 cross-objective.")
+
+
+# ----------------------------------------------------------------------------
+
+# Cell 47
 # # ===== SECTION: LOFO head-to-head comparison — prereqs: LOFO arbitration cell =====
 # # Each method's LOFO-SHIPPED config (gap=2) evaluated over all 50 DS2 falls, compared head-to-head vs the
 # # velocity_weight baseline (which falls each catches; FP; disagreement sets) -- the LOFO analogue of the
@@ -3589,7 +4405,7 @@ for _m in LOFO_METHODS:
 
 # ----------------------------------------------------------------------------
 
-# Cell 40
+# Cell 48
 # ===== SECTION (§29): confusion-matrix evaluation (block-FP + causal-TP; two flows × four parsimony policies) — prereqs: SETUP + clf classifier (Cell 33) + LOFO selector/shipping (Cells 34-35) =====
 # A per-group confusion-matrix select/test that REUSES the shared StratifiedGroupKFold(10) partition from
 # Cell 33 (CLF_FOLDS/fold_of) -- never re-splits. Each held-out fold contributes TP/FN from ITS fall groups
@@ -3875,7 +4691,7 @@ print("[§29] confusion-matrix eval toolkit ready (knob_flag_thr, cells_over_gri
 
 # ----------------------------------------------------------------------------
 
-# Cell 41
+# Cell 49
 # ===== SECTION (§30): method comparison tables (two flows × four parsimony policies) — prereqs: §29 =====
 # Pools each method's 10 held-out folds into one OOF confusion matrix per (flow, policy). Prints ONE table per
 # parsimony policy. Per flow we report Accuracy, F1, and Recall=caught/nF with a 95% Wilson CI (the OOF
@@ -3951,7 +4767,7 @@ print("  drop ride raw-drop candidates (no velocity earliness) => not apples-to-
 
 # ----------------------------------------------------------------------------
 
-# Cell 42
+# Cell 50
 # ===== SECTION (§31): ROC overlay TPR-vs-FP-count (four policies × two flows = 8 figures) — prereqs: §29 =====
 # Per (policy, flow): one figure overlaying 7 curves (the 6 EVAL_METHODS + bare 'drop'). For each method,
 # freeze the non-threshold knobs to that (flow, policy)'s MODE shipped config (aggregate_mode over the per-fold
@@ -4041,7 +4857,7 @@ print(f"  headline; policy='none' ~= the prior §31.")
 
 # ----------------------------------------------------------------------------
 
-# Cell 43
+# Cell 51
 # ===== SECTION (§32): fixed-threshold Accuracy comparison table (four parsimony policies) — prereqs: §29, §30 =====
 # A variant of §30 with a SINGLE flow (Accuracy) and BOTH thresholds PINNED instead of swept:
 #   * anomaly_thr  = 0.2 for EVERY method (no EVAL_THR_GRID sweep -- scored at the single T=0.2).
@@ -4192,13 +5008,13 @@ print("  tracks (const TN + (TP - FP))/N. (This probes the 'drop' baseline only;
 
 # ----------------------------------------------------------------------------
 
-# Cell 44
+# Cell 52
 
 
 
 # ----------------------------------------------------------------------------
 
-# Cell 45
+# Cell 53
 # ===== SECTION (§34): fixed-threshold ROC — velocity_weight+clf_weight vs drop (policy='none' only) — prereqs: §31, §32, §33 =====
 # A FOCUSED §33: ONE figure, ONLY policy='none', ONLY the two headline methods (velocity_weight+clf_weight and
 # the bare drop baseline). Identical machinery/look to §33 -- each method frozen to its §32 policy='none' MODE
@@ -4253,7 +5069,7 @@ print(f"  tables remain the headline.")
 
 # ----------------------------------------------------------------------------
 
-# Cell 46
+# Cell 54
 # ===== SECTION: milestone-5 demo (clf_weight earns earlier prediction) — prereqs: §32 (Cell 40, eval_select_test_fixed), LOFO (aggregate_mode), clf classifier (Cell 33) =====
 # --- Milestone 5 Demo (compare): THREE stacked panels; every method at its §33 policy='none' SHIPPED config, anomaly_thr=0.2 ---
 #   Effective anomaly thr = anomaly_thr / (vel_w*clf_w) at a DECISION FRAME end_win; predicted-Z star at (end_win+gap, est_Z).
@@ -4398,7 +5214,7 @@ for _p in _m5_panels:
 
 # ----------------------------------------------------------------------------
 
-# Cell 47
+# Cell 55
 # --- Milestone 5 Demo: velocity_weight+clf_weight deep look (adds a clf_score_history axis) ---
 # Cell-26-style deep look of velocity_weight+clf_weight on a SECOND bottom-criterion fall (M5_FALL_F:
 # velocity_weight+clf_weight predicts >=0.2s before, velocity_weight does not), at the §33 shipped config +
@@ -4446,7 +5262,7 @@ plot_fall_window(
 
 # ----------------------------------------------------------------------------
 
-# Cell 48
+# Cell 56
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION (§26): OOF two-metric comparison toolkit — prereqs: SETUP + Comparison toolkit + clf classifier (§24) + the REFACTORED LOFO selector (run_lofo returns per_fall) =====
 # # Honest replacement for the parked in-sample F1/F2 comparison cells. Ranks the composable token methods
@@ -4626,7 +5442,7 @@ plot_fall_window(
 
 # ----------------------------------------------------------------------------
 
-# Cell 49
+# Cell 57
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION (§27): OOF single-method headline table — prereqs: §26 toolkit =====
 # # Runs each roster method through LOFO ONCE (fills LOFO_CACHE) and prints the evaluation_protocol.md §7
@@ -4653,7 +5469,7 @@ plot_fall_window(
 
 # ----------------------------------------------------------------------------
 
-# Cell 50
+# Cell 58
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION (§28): OOF pairwise comparison (two co-primary metrics) — prereqs: §26 toolkit (+ §27 fills the cache) =====
 # # Each pair asks "is A better than B?" with Metric 1 (paired dTPR CI) and Metric 2 (paired median dlead CI +
@@ -4672,7 +5488,7 @@ plot_fall_window(
 
 # ----------------------------------------------------------------------------
 
-# Cell 51
+# Cell 59
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: drop <-> velocity (TP/FN) — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # # Self-contained: selects (and caches) the methods it needs via ensure_selected; depends on no other section.
@@ -4689,7 +5505,7 @@ plot_fall_window(
 
 # ----------------------------------------------------------------------------
 
-# Cell 52
+# Cell 60
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: drop <-> velocity (FP) — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # # Self-contained: re-derives the comparison via ensure_selected (does not depend on the TP/FN cell).
@@ -4703,7 +5519,7 @@ plot_fall_window(
 
 # ----------------------------------------------------------------------------
 
-# Cell 53
+# Cell 61
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: accel quadratic-Az vs numeric-Az — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # # numeric_acceleration is declared HERE (local); the quadratic centroidAz_history comes from SETUP (cell 8).
@@ -4762,7 +5578,7 @@ plot_fall_window(
 
 # ----------------------------------------------------------------------------
 
-# Cell 54
+# Cell 62
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: accel ROC sweep (drop / weighted-velocity / accel) — prereqs: SETUP (cells 1-10) =====
 # # --- Cell 34 (B): accel ROC sweep (anomaly-threshold sweep, gap in [2,3,4], HVRAE) ---
@@ -4825,7 +5641,7 @@ plot_fall_window(
 
 # ----------------------------------------------------------------------------
 
-# Cell 55
+# Cell 63
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: classifier (accel-only / mvp-only / both / neither) — prereqs: SETUP + Toolkit (31a) =====
 # for gap in GAPS:
@@ -4877,7 +5693,7 @@ plot_fall_window(
 
 # ----------------------------------------------------------------------------
 
-# Cell 56
+# Cell 64
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: MVP (velocity) vs Accel demo — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # # Plots both methods' effective anomaly thresholds, predicted heights (1st-order velocity, 2nd-order
@@ -4918,7 +5734,7 @@ plot_fall_window(
 
 # ----------------------------------------------------------------------------
 
-# Cell 57
+# Cell 65
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: accel <-> velocity (TP/FN) — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # config_results_av = {}
@@ -4932,7 +5748,7 @@ plot_fall_window(
 
 # ----------------------------------------------------------------------------
 
-# Cell 58
+# Cell 66
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: accel <-> velocity (FP) — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # # Self-contained: re-derives the comparison via ensure_selected (does not depend on the TP/FN cell).
@@ -4946,7 +5762,7 @@ plot_fall_window(
 
 # ----------------------------------------------------------------------------
 
-# Cell 59
+# Cell 67
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: accel_weight_thr <-> velocity — prereqs: SETUP (cells 1-10) + Toolkit (31a) =====
 # # accel_weight_thr = velocity detection + a weighted-anomaly threshold = PRODUCT of velocity's drop-ratio
@@ -4984,7 +5800,7 @@ plot_fall_window(
 
 # ----------------------------------------------------------------------------
 
-# Cell 60
+# Cell 68
 # [PARKED — superseded by the confusion-matrix evaluation (§29–§31); kept verbatim for reference. Uncomment to run.]
 # # ===== SECTION: clf_weight <-> velocity_weight (eval + lead-time) — prereqs: SETUP + Toolkit (31a) + clf_weight classifier cell =====
 # # velocity_weight+clf_weight = velocity detection + effective-anomaly threshold = PRODUCT of velocity's
