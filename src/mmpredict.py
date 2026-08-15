@@ -3328,7 +3328,12 @@ def _fp_at(scored, T, gts, calc):
 
 def lofo_calibrate(scored, in_fold_gts, calc, budget=LOFO_BUDGET):
     """Smallest thr on _THR_GRID whose FP-cluster count stays <= budget for ALL higher thr (left edge of
-    the top <=budget plateau; FP is non-monotone -> scan high->low, stop at first violation)."""
+    the top <=budget plateau; FP is non-monotone -> SCAN DIRECTION IS high->low, stop at first violation,
+    so `best` keeps being overwritten by ever-smaller feasible thr and ends at the plateau's LEFT edge).
+    SHARED CONVENTION: ties resolve to the LEFT EDGE of the top plateau (smallest thr attaining the best score).
+    The same convention is used by alofo_calibrate and by eval_select_test/_eval_fold_summaries -- do not
+    let them drift: the left edge is the SENSITIVE end (more falls caught, more false alarms), so mixing
+    edges across protocols would make a config's win attributable to the tie-break, not the config."""
     best = None
     for T in _THR_GRID[::-1]:
         if _fp_at(scored, float(T), in_fold_gts, calc) <= budget:
@@ -3553,6 +3558,10 @@ for _m in LOFO_METHODS:
 #           winner      := max (TPR, mean_lead, thr, -total_scale) over FEASIBLE configs
 #   HERE:   anomaly_thr := argmax Accuracy over _THR_GRID                 [an OBJECTIVE]
 #           winner      := max (ACC, mean_lead, thr, -total_scale)   <- only TPR -> Accuracy
+# BOTH resolve a tie the SAME way -- SHARED CONVENTION: ties go to the LEFT EDGE of the top plateau (the
+# smallest threshold attaining the best score), also used by eval_select_test/_eval_fold_summaries (§29).
+# The left edge is the SENSITIVE end (more falls caught, more false alarms); keeping every protocol on the
+# same edge is what makes a config's win attributable to the config and not to the tie-break.
 #
 # Everything else is identical and mostly REUSED VERBATIM from the LOFO cells: same leave-one-fall-out
 # folding over the 50 DS2 falls, same lofo_knob_grid, same lofo_scores/_lofo_kwargs detect_falls pass, same
@@ -3639,13 +3648,15 @@ def _alofo_acc_grid(fF, bv, in_fold_gts, grid=_THR_GRID):
 
 
 def alofo_calibrate(fF, bv, in_fold_gts):
-    """The LOFO-Accuracy analogue of lofo_calibrate. Instead of the left edge of the FP<=budget plateau,
-    return the _THR_GRID threshold MAXIMIZING in-fold Accuracy; ties -> the LARGER threshold (the same
-    conservative / FP-headroom preference that lofo_calibrate's plateau edge encodes). Never infeasible
-    (Accuracy is always defined), so -- unlike lofo_calibrate -- no config is ever dropped from a fold.
+    """The LOFO-Accuracy analogue of lofo_calibrate: return the _THR_GRID threshold MAXIMIZING in-fold
+    Accuracy. SHARED CONVENTION: ties resolve to the LEFT EDGE of the top plateau (smallest thr attaining the best score).
+    Implemented as max by (acc, -thr) so a tie picks the SMALLEST tied threshold -- matching
+    lofo_calibrate's high->low scan and eval_select_test/_eval_fold_summaries. Never infeasible (Accuracy
+    is always defined), so -- unlike lofo_calibrate -- no config is ever dropped from a fold.
     Returns (T, acc, tp, fp)."""
     acc, TP, FP = _alofo_acc_grid(fF, bv, in_fold_gts)
-    t = max(range(len(_THR_GRID)), key=lambda i: (float(acc[i]), float(_THR_GRID[i])))
+    # ties -> LEFT edge of the top plateau: negate thr so the max prefers the smallest tied threshold.
+    t = max(range(len(_THR_GRID)), key=lambda i: (float(acc[i]), -float(_THR_GRID[i])))
     return float(_THR_GRID[t]), float(acc[t]), int(TP[t]), int(FP[t])
 
 
@@ -3738,7 +3749,8 @@ print("[A-LOFO §1] selector ready (alofo_flags, _alofo_acc_grid, alofo_calibrat
 #       thresholded detection list (the vectorized searchsorted counting is the whole basis of selection).
 #   C3  ACC parity: the vectorized _alofo_acc_grid must equal a scalar (TP+TN)/N recount at sampled thresholds.
 #   C4  CALIBRATE optimality: alofo_calibrate must return the true argmax of the Accuracy grid, and on ties
-#       the LARGEST such threshold (the documented conservative tie-break).
+#       the SMALLEST such threshold -- the LEFT EDGE of the top plateau (the shared convention, matching
+#       lofo_calibrate's high->low scan and eval_select_test/_eval_fold_summaries).
 #   C5  WINDOW parity: the fall flag window must be exactly lead_time_for_fall's window, so "flagged" and
 #       "has a lead" cannot disagree -- checked against lead_time_for_fall itself on real detections.
 _achk = compute_metric_early_predict(prediction_gap=LOFO_GAP, lower_bound=5)
@@ -3793,7 +3805,7 @@ for _cfg in _asample:
                 f"flag/lead window mismatch at F={_F}, T={_T}: flag={_fF[int(_F)] >= _T} lead_ok={_ok}"
             _n_c5 += 1
 
-    # C4: alofo_calibrate returns the TRUE argmax, with the larger-threshold tie-break
+    # C4: alofo_calibrate returns the TRUE argmax, with the LEFT-EDGE (smaller-threshold) tie-break
     for _hold in (None, _achk_allg[0], _achk_allg[len(_achk_allg) // 2], _achk_allg[-1]):
         _infold = [g for g in _achk_allg if g != _hold]
         _T_sel, _acc_sel, _tp_sel, _fp_sel = alofo_calibrate(_fF, _bv, _infold)
@@ -3801,15 +3813,16 @@ for _cfg in _asample:
         _best = float(np.max(_accs))
         assert abs(_acc_sel - _best) < 1e-12, f"calibrate not argmax: got {_acc_sel}, best {_best}"
         _ties = [float(_THR_GRID[i]) for i in range(len(_THR_GRID)) if abs(float(_accs[i]) - _best) < 1e-12]
-        assert abs(_T_sel - max(_ties)) < 1e-12, \
-            f"calibrate tie-break must pick the LARGEST tied thr: got {_T_sel}, expected {max(_ties)}"
+        assert abs(_T_sel - min(_ties)) < 1e-12, \
+            f"calibrate tie-break must pick the SMALLEST tied thr (left edge of the top plateau): " \
+            f"got {_T_sel}, expected {min(_ties)}"
         _n_c4 += 1
 
 print(f"[A-LOFO §2] cross-checks PASSED on real data over {len(_asample)} knob configs:")
 print(f"    C1 return_scores parity      : {_n_c1:5d} assertions")
 print(f"    C2 flag vs naive recount     : {_n_c2:5d} assertions")
 print(f"    C3 vectorized-Accuracy parity: {_n_c3:5d} assertions")
-print(f"    C4 calibrate argmax+tiebreak : {_n_c4:5d} assertions")
+print(f"    C4 calibrate argmax+LEFT-edge: {_n_c4:5d} assertions")
 print(f"    C5 flag window == lead window: {_n_c5:5d} assertions")
 
 
@@ -4275,6 +4288,8 @@ print("=" * 118)
 print(f"A-LOFO §8  cross-objective comparison  |  gap={LOFO_GAP}; IDENTICAL leave-one-fall-out folding, knob grid")
 print(f"  A = FP-budget LOFO : thr := left edge of FP<={LOFO_BUDGET} plateau; winner by (TPR, lead, thr, -scale)")
 print("  B = Accuracy  LOFO : thr := argmax Accuracy;                      winner by (ACC, lead, thr, -scale)")
+print("  BOTH resolve a tied threshold to the LEFT EDGE of the top plateau (shared convention), so any")
+print("  difference below is the OBJECTIVE, not the tie-break.")
 print("=" * 118)
 print(f"  {'method':<40s} {'A TPR':>7s} {'B TPR':>7s} {'dTPR':>7s} {'dTPR 95% CI':>18s} "
       f"{'A lead':>7s} {'B lead':>7s} {'agree':>7s}")
@@ -4419,6 +4434,11 @@ print("  §5 head-to-head+diagrams, §6 two-metric toolkit, §7 headline table+p
 # decide WHICH config to keep among (near-)ties; the selection key is (score, parsimony, threshold) -- the
 # parsimony term comes BEFORE the threshold (the old key buried it last, so it never fired and richer grids
 # overfit the train folds: a method scored below its own submethod).
+# THRESHOLD TIE-BREAK -- SHARED CONVENTION: ties resolve to the LEFT EDGE of the top plateau (the smallest
+# threshold attaining the best score), identical to lofo_calibrate (high->low scan) and alofo_calibrate. The
+# score is flat over long threshold runs, so this rule -- not the score -- fixes the shipped operating point;
+# the left edge is the SENSITIVE end (more falls caught, more false alarms). Changing it at one site only
+# would make a config's win attributable to the tie-break instead of the config.
 #   - 'n_active'    : fewest ACTIVE weight channels (scale>0 / scale_accel>0 / scale_clf>0), then total scale,
 #                     then nonlinearity -> collapses a richer method to its submethod on ties.
 #   - 'total_scale' : smallest summed weight first, then channel-count, then nonlinearity.
@@ -4603,9 +4623,15 @@ def _eval_per_knob(method):
 
 
 def _eval_fold_summaries(method, flow):
-    """Per fold, per knob: (best train flow-score, conservative T). Cached by (cmeth, flow) so the grid sweep
-    runs ONCE per (method, flow) and all four policies are cheap O(knobs) reductions over it. Conservative T =
-    the largest grid threshold achieving the knob's best score (np.lexsort: primary score, secondary T)."""
+    """Per fold, per knob: (best train flow-score, plateau-LEFT-EDGE T). Cached by (cmeth, flow) so the grid
+    sweep runs ONCE per (method, flow) and all four policies are cheap O(knobs) reductions over it.
+    SHARED CONVENTION: ties resolve to the LEFT EDGE of the top plateau (smallest thr attaining the best
+    score) -- the same rule as lofo_calibrate (high->low scan) and alofo_calibrate. The score is frequently
+    FLAT over a range of adjacent thresholds, so this choice, not the score, decides the shipped operating
+    point: the left edge is the SENSITIVE end (more falls caught, more false alarms). Mixing edges across
+    protocols would make a config's win attributable to the tie-break rather than the config, so do not
+    change one site without the others. Implemented via np.lexsort with a NEGATED secondary key
+    (primary score, secondary -T) so [-1] = max score then SMALLEST tied T."""
     cmeth = canonical_method(method)
     key = (cmeth, flow)
     if key in _EVAL_SUMM_CACHE:
@@ -4617,7 +4643,7 @@ def _eval_fold_summaries(method, flow):
         row = []
         for (_cfg, _axes, fF, fB) in per_knob:
             sc = flow_score_grid(flow, cells_over_grid(fF, fB, trF, trB))   # score over EVAL_THR_GRID
-            bi = int(np.lexsort((EVAL_THR_GRID, sc))[-1])                   # max score, then largest T
+            bi = int(np.lexsort((-EVAL_THR_GRID, sc))[-1])                  # max score, then SMALLEST T (left edge)
             row.append((float(sc[bi]), float(EVAL_THR_GRID[bi])))
         fold_summ.append(row)
     _EVAL_SUMM_CACHE[key] = fold_summ
@@ -4644,7 +4670,9 @@ def eval_select_test(method, flow, policy='none'):
     """OOF select/test over the 10 shared StratifiedGroupKFold folds for one (method, flow, policy).
     Per fold: select (knob, T) on the 9 TRAIN folds by the policy's rule, apply to the held-out fold via
     eval_confusion, accumulate. Pool all 10 held-out -> one OOF confusion matrix. Selection key is
-    (score, parsimony, T) -- parsimony BEFORE threshold. 'none' = (score, T) only. 'tol_1se' = simplest config
+    (score, parsimony, T) -- parsimony BEFORE threshold; the T term prefers the SMALLER threshold (the shared
+    LEFT-EDGE-of-the-top-plateau convention, matching lofo_calibrate / alofo_calibrate / _eval_fold_summaries).
+    'none' = (score, T) only. 'tol_1se' = simplest config
     (n_active flavor) within one bootstrap SE of the best train score. Degenerate fold (0 train falls) is ruled
     out by Cell 33's falls/fold>=1 assert. Returns the pooled cells + per-fold winners (power-canonicalized,
     so §31's aggregate_mode is stable). Cached by (cmeth, flow, policy)."""
@@ -4663,17 +4691,21 @@ def eval_select_test(method, flow, policy='none'):
     for f in range(CLF_K):
         trF, trB, teF, teB = EVAL_FOLDS[f]
         summ = fold_summ[f]
+        # SHARED CONVENTION: ties resolve to the LEFT EDGE of the top plateau (smallest thr attaining the
+        # best score) -- summ[k][1] is already that per-knob left edge, and the cross-knob tie-break below
+        # negates it so a tie between knobs also prefers the smaller threshold. Same rule as lofo_calibrate
+        # (high->low scan) and alofo_calibrate; keep all sites in step.
         if policy == 'none':
-            widx = max(range(nk), key=lambda k: (summ[k][0], summ[k][1]))
+            widx = max(range(nk), key=lambda k: (summ[k][0], -summ[k][1]))
         elif policy in ('n_active', 'total_scale'):
-            widx = max(range(nk), key=lambda k: (summ[k][0], tuple(-x for x in ptups[k]), summ[k][1]))
+            widx = max(range(nk), key=lambda k: (summ[k][0], tuple(-x for x in ptups[k]), -summ[k][1]))
         else:                                          # tol_1se: simplest within 1 bootstrap SE of best
             best  = max(summ[k][0] for k in range(nk))
-            b_idx = max(range(nk), key=lambda k: (summ[k][0], summ[k][1]))      # the best config (for the SE)
+            b_idx = max(range(nk), key=lambda k: (summ[k][0], -summ[k][1]))     # the best config (for the SE)
             rng   = np.random.default_rng([EVAL_SEED, _METHOD_ID[cmeth], _FLOW_ID[flow], f])
             se    = _boot_se(per_knob[b_idx][2], per_knob[b_idx][3], trF, trB, summ[b_idx][1], flow, rng)
             elig  = [k for k in range(nk) if summ[k][0] >= best - se]
-            widx  = min(elig, key=lambda k: (ptups[k], -summ[k][1]))           # simplest, then conservative T
+            widx  = min(elig, key=lambda k: (ptups[k], summ[k][1]))            # simplest, then LEFT-edge (smaller) T
         cfg, _axes, fF, fB = per_knob[widx]; T = summ[widx][1]
         tp, fp, fn, tn = eval_confusion(fF, fB, teF, teB, T)                    # apply to held-out fold
         TP += tp; FP += fp; FN += fn; TN += tn
@@ -4824,7 +4856,10 @@ for _policy in EVAL_PARSIMONY:
             plt.plot(_fpc, _tpr, '-', color=_color, linewidth=1.8,
                      label=f"{canonical_method(_m)}  (pAUC15={_au:.3f})")
             _sc = flow_score_grid(_flow, _cells)                   # operating point: max flow score on all data
-            _bi = int(np.lexsort((EVAL_THR_GRID, _sc))[-1])        # max score, then largest (conservative) T
+            # SHARED CONVENTION: ties -> LEFT EDGE of the top plateau (smallest thr attaining the best score),
+            # matching _eval_fold_summaries / eval_select_test so this MARKER sits at the operating point the
+            # protocol actually ships (negated secondary key => [-1] is max score then SMALLEST tied T).
+            _bi = int(np.lexsort((-EVAL_THR_GRID, _sc))[-1])       # max score, then SMALLEST T (left edge)
             plt.scatter([_fpc[_bi]], [_tpr[_bi]], color=_color, s=70, zorder=5,
                         edgecolors='k', linewidths=0.6)
             _cfg_lines.append(f"    {canonical_method(_m):<40s} {_fmt_knob(_mode_knob):<52s} "
@@ -4905,7 +4940,8 @@ def eval_select_test_fixed(method, policy='none'):
     anomaly_thr pinned to EVAL_FIXED_THR. Only the weight knobs are selected, by TRAIN Accuracy at the fixed
     threshold, per fold; the winner is applied to the held-out fold at the SAME fixed threshold; the 10 held-out
     folds pool into one OOF confusion matrix. Selection key = (Accuracy, parsimony) -- the threshold is constant
-    so §30's conservative-T tie-break is inert. Cached by (canonical_method, policy)."""
+    so §30's plateau tie-break (LEFT EDGE of the top plateau) is INERT here: there is no plateau to resolve
+    when anomaly_thr is pinned. Cached by (canonical_method, policy)."""
     cmeth = canonical_method(method)
     key = (cmeth, policy)
     if key in EVAL_FIXED_CACHE:
