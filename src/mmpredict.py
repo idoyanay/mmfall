@@ -1720,7 +1720,7 @@ print("=" * 80)
 # §29/§32/§34 reuse exactly three things from the old LOFO selector: the knob-grid builder
 # (lofo_knob_grid), the detect_falls(return_scores=True) wrapper (lofo_scores + _lofo_kwargs), and the
 # threshold grid (_THR_GRID, which §29 aliases as EVAL_THR_GRID). The leave-one-fall-out protocol itself
-# (run_lofo / lofo_select / lofo_calibrate / _tpr_lead / _fp_at / _wilson / _GPF / LOFO_BUDGET) is gone.
+# (run_lofo / lofo_select / lofo_calibrate / _tpr_lead / _fp_at / _GPF / LOFO_BUDGET) is gone.
 # The 'lofo_' names are historical and impose no folding -- these are folding-agnostic utilities.
 
 # ===== SECTION: LOFO selector (honest within-DS2 config selection) — prereqs: SETUP + comparison-toolkit + clf_weight classifier cell =====
@@ -1846,7 +1846,7 @@ def aggregate_mode(fold_winners):
 # vote). centroidZ_thr is an OPERATING-POINT knob (like anomaly_thr) -> deliberately NOT a parsimony axis.
 #
 # DISTINCT from the LOFO cells 34-36 (leave-one-fall-out under an FP-cluster budget; no TN, no confusion
-# matrix). Reused FOLDING-AGNOSTIC utilities only: lofo_knob_grid, lofo_scores, aggregate_mode, _wilson.
+# matrix). Reused FOLDING-AGNOSTIC utilities only: lofo_knob_grid, lofo_scores, aggregate_mode.
 # Footgun: the causal-TP window uses the DETECTOR's lower_bound=5, NOT CLF_LOWER_BOUND=10.
 # NOTE: standalone accel_weight / clf_weight ride RAW-DROP candidates (no velocity earliness), so they are
 # NOT apples-to-apples with the velocity_weight curves; surfaced in §30/§31.
@@ -2148,15 +2148,18 @@ def _fmt_knob(knob):
 # ----------------------------------------------------------------------------
 
 # Cell 18
-# ===== SECTION (§32): fixed-threshold Accuracy comparison table — prereqs: §29 =====
-# A SINGLE flow (Accuracy) with BOTH thresholds PINNED instead of swept:
+# ===== SECTION (§32): fixed-threshold comparison table — selection by ACCURACY — prereqs: §29 =====
+# BOTH thresholds are PINNED instead of swept:
 #   * anomaly_thr  = 0.2 for EVERY method (no EVAL_THR_GRID sweep -- scored at the single T=0.2).
 #   * centroidZ_thr = 0.5 for methods that INCLUDE velocity_weight, 0.4 for those that DON'T.
-# Only the WEIGHT knobs (velocity scale/power, scale_accel, scale_clf) are still selected per fold by TRAIN
-# Accuracy via the shared StratifiedGroupKFold(10) OOF (decide on 9 train folds, apply to held-out, pool).
-# Selection is plain argmax of train Accuracy -- ties fall to the FIRST config in grid order, which is the
+# Only the WEIGHT knobs (velocity scale/power, scale_accel, scale_clf) are selected per fold, by TRAIN score at
+# the fixed threshold, via the shared StratifiedGroupKFold(10) OOF (decide on 9 train folds, apply to the
+# held-out fold, pool all 10 into ONE confusion matrix per method).
+# Selection is plain argmax of the train score -- ties fall to the FIRST config in grid order, which is the
 # all-weights-off one (scale/scale_accel/scale_clf = 0), so a tie ships the unweighted detector. Accuracy is
-# near-degenerate here (huge constant TN), so ties are common: read the TP/FP/FN/TN cells, not just A:Acc.
+# near-degenerate here (huge constant TN), so ties are common: read the TP/FP/FN/TN cells, not just Acc.
+# The table reports BOTH Accuracy and Recall for every method, regardless of which one drove the selection --
+# so the recall cost of an Accuracy-optimal config is visible. §32b repeats it selecting by Recall.
 # REUSES §29's cached per-knob (fF,fB) filtered to the pinned centroidZ_thr and §29's eval_confusion at T=0.2.
 # Winners are cached in EVAL_FIXED_CACHE and consumed by the §34 ROC.
 
@@ -2165,8 +2168,8 @@ _FIXED_ALL_METHODS = EVAL_FIXED_METHODS + [EVAL_BASELINE]
 _FIXED_OP_IDX      = int(np.argmin(np.abs(EVAL_THR_GRID - 0.2)))  # grid index of the 0.2 operating threshold
 EVAL_FIXED_THR     = float(EVAL_THR_GRID[_FIXED_OP_IDX])          # pin anomaly_thr to the GRID value (==0.2) so §34 matches
 _FIXED_THR1        = np.array([EVAL_FIXED_THR])                   # 1-element grid for vectorized train scoring
-EVAL_FIXED_CACHE   = {}    # canonical_method -> select/test result (consumed by §34)
-_FIXED_ACC_CACHE   = {}    # canonical_method -> (per_knob_filtered, acc[fold][knob])
+EVAL_FIXED_CACHE   = {}    # (canonical_method, select_by) -> select/test result (consumed by §34)
+_FIXED_CELL_CACHE  = {}    # canonical_method -> (per_knob_filtered, cells[fold][knob] = (tp,fp,fn,tn))
 
 
 def _fixed_cz(method):
@@ -2174,113 +2177,122 @@ def _fixed_cz(method):
     return 0.5 if 'velocity_weight' in parse_method(method) else 0.4
 
 
-def _fixed_per_knob_acc(method):
+def fixed_metric(name, tp, fp, fn, tn):
+    """Scalar score at the pinned operating point. 'acc' = (TP+TN)/N -- a (TP-FP) proxy here, since TN is a huge
+    near-constant. 'recall' = TP/(TP+FN) -- the OOF catch rate over falls, blind to false alarms."""
+    if name == 'acc':
+        n = tp + fp + fn + tn
+        return (tp + tn) / n if n else 0.0
+    if name == 'recall':
+        return tp / (tp + fn) if (tp + fn) else 0.0
+    raise ValueError(f"unknown metric {name!r}")
+
+
+def _fixed_per_knob_cells(method):
     """Filter §29's cached per-knob (fF,fB) to the pinned centroidZ_thr, then precompute per-fold per-knob TRAIN
-    Accuracy at the fixed threshold. Cached per method. Reuses _eval_per_knob (the only costly detector pass)."""
+    (TP,FP,FN,TN) at the fixed threshold. Metric-agnostic -> cached once per method and shared by every
+    select_by. Reuses _eval_per_knob (the only costly detector pass)."""
     cmeth = canonical_method(method)
-    if cmeth in _FIXED_ACC_CACHE:
-        return _FIXED_ACC_CACHE[cmeth]
+    if cmeth in _FIXED_CELL_CACHE:
+        return _FIXED_CELL_CACHE[cmeth]
     cz = _fixed_cz(method)
     per_knob = [t for t in _eval_per_knob(method) if abs(t[0]['centroidZ_thr'] - cz) < 1e-9]   # pin centroidZ_thr
     assert per_knob, f"no knob with centroidZ_thr={cz} for {cmeth}"
-    acc = [[float(flow_score_grid('acc', cells_over_grid(fF, fB, EVAL_FOLDS[f][0], EVAL_FOLDS[f][1], _FIXED_THR1))[0])
-            for (_c, _a, fF, fB) in per_knob] for f in range(CLF_K)]
-    _FIXED_ACC_CACHE[cmeth] = (per_knob, acc)
-    return per_knob, acc
+    cells = []
+    for f in range(CLF_K):
+        trF, trB, _teF, _teB = EVAL_FOLDS[f]
+        row = []
+        for (_c, _a, fF, fB) in per_knob:
+            d = cells_over_grid(fF, fB, trF, trB, _FIXED_THR1)      # 1-element grid at the pinned threshold
+            row.append((int(d['TP'][0]), int(d['FP'][0]), int(d['FN'][0]), int(d['TN'][0])))
+        cells.append(row)
+    _FIXED_CELL_CACHE[cmeth] = (per_knob, cells)
+    return per_knob, cells
 
 
-def eval_select_test_fixed(method):
-    """OOF select/test for ONE method with centroidZ_thr pinned (0.5 vel / 0.4 non-vel) and anomaly_thr pinned
-    to EVAL_FIXED_THR. Only the weight knobs are selected, by TRAIN Accuracy at the fixed threshold, per fold;
-    the winner is applied to the held-out fold at the SAME fixed threshold; the 10 held-out folds pool into one
-    OOF confusion matrix. Selection = argmax train Accuracy; ties -> first in grid order (the all-weights-off
-    config). The threshold is constant, so §29's plateau tie-break is INERT here -- there is no plateau to
-    resolve when anomaly_thr is pinned. Cached by canonical_method."""
+def eval_select_test_fixed(method, select_by='acc'):
+    """OOF select/test for ONE method with centroidZ_thr pinned (0.5 vel / 0.4 non-vel) and anomaly_thr pinned to
+    EVAL_FIXED_THR. Only the weight knobs are selected, by TRAIN `select_by` ('acc' or 'recall') at the fixed
+    threshold, per fold; the winner is applied to the held-out fold at the SAME fixed threshold; the 10 held-out
+    folds pool into one OOF confusion matrix. Selection = argmax; ties -> first in grid order (the
+    all-weights-off config). The threshold is constant, so §29's plateau tie-break is INERT here -- there is no
+    plateau to resolve when anomaly_thr is pinned. Cached by (canonical_method, select_by)."""
     cmeth = canonical_method(method)
-    if cmeth in EVAL_FIXED_CACHE:
-        return EVAL_FIXED_CACHE[cmeth]
-    per_knob, acc = _fixed_per_knob_acc(method)
+    key = (cmeth, select_by)
+    if key in EVAL_FIXED_CACHE:
+        return EVAL_FIXED_CACHE[key]
+    per_knob, cells = _fixed_per_knob_cells(method)
     nk = len(per_knob)
     TP = FP = FN = TN = 0
     winners = []
     for f in range(CLF_K):
         _trF, _trB, teF, teB = EVAL_FOLDS[f]
-        row = acc[f]
-        widx = max(range(nk), key=lambda k: row[k])                            # max acc; ties -> first (grid order)
+        row = [fixed_metric(select_by, *cells[f][k]) for k in range(nk)]
+        widx = max(range(nk), key=lambda k: row[k])                            # argmax; ties -> first (grid order)
         cfg, _axes, fF, fB = per_knob[widx]
         tp, fp, fn, tn = eval_confusion(fF, fB, teF, teB, EVAL_FIXED_THR)      # apply to held-out at fixed thr
         TP += tp; FP += fp; FN += fn; TN += tn
         winners.append(dict(_canon_inert(cfg), anomaly_thr=EVAL_FIXED_THR))
-    res = dict(method=cmeth, flow='acc', TP=TP, FP=FP, FN=FN, TN=TN, winners=winners)
-    EVAL_FIXED_CACHE[cmeth] = res
+    res = dict(method=cmeth, select_by=select_by, TP=TP, FP=FP, FN=FN, TN=TN, winners=winners)
+    EVAL_FIXED_CACHE[key] = res
     return res
 
 
-# nested pairs for the Accuracy-axis monotonicity check (both contain velocity_weight; the non-velocity
-# standalones -- accel_weight / clf_weight / clf_weight+accel_weight / drop -- ride raw-drop candidates, are
-# NOT nested under velocity, and are excluded).
-_fixed_toks   = {m: parse_method(m) for m in _FIXED_ALL_METHODS}
-_fixed_nested = [(a, b) for a in _FIXED_ALL_METHODS for b in _FIXED_ALL_METHODS
-                 if a != b and 'velocity_weight' in _fixed_toks[a] and _fixed_toks[a] < _fixed_toks[b]]
+def print_fixed_table(select_by, tag):
+    """Print the pooled-OOF comparison table for one selection metric. Reports Accuracy AND Recall for every
+    method (whichever drove the selection), plus the raw pooled cells."""
+    print("=" * 96)
+    print(f"{tag}  fixed-threshold comparison  |  selected by {select_by.upper()}  |  "
+          f"StratifiedGroupKFold({CLF_K}) OOF, anomaly_thr={EVAL_FIXED_THR:g}, centroidZ_thr=0.5(vel)/0.4(non-vel)")
+    print(f"  causal-TP [F-{EVAL_LB},F-{EVAL_GAP}], block-FP (L={CLF_BLOCK_L}); only weight knobs selected.")
+    print("=" * 96)
+    print(f"  {'method':<40s} {'Acc':>7s} {'Recall':>7s}   {'TP/FP/FN/TN':>18s}")
+    print("-" * 96)
+    for _m in _FIXED_ALL_METHODS:
+        r = eval_select_test_fixed(_m, select_by)
+        a = fixed_metric('acc',    r['TP'], r['FP'], r['FN'], r['TN'])
+        rc = fixed_metric('recall', r['TP'], r['FP'], r['FN'], r['TN'])
+        _cells = f"{r['TP']}/{r['FP']}/{r['FN']}/{r['TN']}"
+        print(f"  {r['method']:<40s} {a:>7.4f} {rc:>7.3f}   {_cells:>18s}")
+    print("-" * 96)
 
-print("=" * 96)
-print(f"§32  fixed-threshold ACCURACY comparison  |  StratifiedGroupKFold({CLF_K}) OOF, "
-      f"anomaly_thr={EVAL_FIXED_THR:g}, centroidZ_thr=0.5(vel)/0.4(non-vel)")
-print(f"  causal-TP [F-{EVAL_LB},F-{EVAL_GAP}], block-FP (L={CLF_BLOCK_L}); only weight knobs selected (by train Accuracy).")
-print("=" * 96)
-print(f"  {'method':<40s} {'A:Acc':>7s}   {'A TP/FP/FN/TN':>18s}")
-print("-" * 96)
-_accs = {}
-for _m in _FIXED_ALL_METHODS:
-    r = eval_select_test_fixed(_m)
-    a = flow_score('acc', r['TP'], r['FP'], r['FN'], r['TN'])
-    _accs[canonical_method(_m)] = a
-    _cells = f"{r['TP']}/{r['FP']}/{r['FN']}/{r['TN']}"
-    print(f"  {r['method']:<40s} {a:>7.4f}   {_cells:>18s}")
-print("-" * 96)
-_viol = []
-for _sub, _sup in _fixed_nested:
-    dA = _accs[canonical_method(_sup)] - _accs[canonical_method(_sub)]
-    if dA < -1e-9:
-        _viol.append(f"    {canonical_method(_sup)}  <  {canonical_method(_sub)}:  dAcc={dA:+.4f}")
-if _viol:
-    print("  MONOTONICITY VIOLATIONS (super < nested sub, Accuracy):")
-    for _v in _viol: print(_v)
-else:
-    print("  monotonicity OK: every nested super-method >= its sub-methods on Accuracy.")
-print()
-print("How to read: A:Acc = OOF pooled Accuracy at the PINNED operating point (anomaly_thr=0.2; centroidZ_thr =")
-print("  0.5 for velocity_weight methods, 0.4 otherwise); only the weight knobs are OOF-selected (by train")
-print("  Accuracy). Accuracy ~ const+(TP-FP)/N (huge constant TN) so it is compressed near 100% -- read the")
-print("  TP/FP/FN/TN cells alongside it. Winners are cached in EVAL_FIXED_CACHE and consumed by the §34 ROC.")
 
-# --- drop-method anomaly_thr sensitivity probe (centroidZ_thr=0.4 pinned; sweep a few LOW thresholds) ---
-# 'drop' has no weight knobs, so its §32 config is unique (just centroidZ_thr=0.4) and the OOF pooled matrix
-# equals the all-data matrix; here that single config is re-scored at several anomaly_thr values BELOW the
-# pinned 0.2 to see how Accuracy / TP/FP/FN/TN move as the anomaly gate loosens (lower thr -> more TP & FP).
-_drop_pk, _ = _fixed_per_knob_acc('drop')
-assert len(_drop_pk) == 1, f"'drop' should have a single centroidZ_thr=0.4 config, got {len(_drop_pk)}"
-_d_fF, _d_fB = _drop_pk[0][2], _drop_pk[0][3]
-print()
-print("=" * 96)
-print(f"§32  'drop' anomaly_thr sensitivity  |  centroidZ_thr=0.4 (pinned)  |  over ALL {nF} falls / {nB} blocks")
-print("=" * 96)
-print(f"  {'anomaly_thr':>11s} {'A:Acc':>7s}   {'TP/FP/FN/TN':>18s}")
-print("-" * 96)
-for _T in (0.05, 0.1, 0.2, 0.3, EVAL_FIXED_THR):
-    _tp, _fp, _fn, _tn = eval_confusion(_d_fF, _d_fB, list(allF), normal_gids, _T)
-    _a = flow_score('acc', _tp, _fp, _fn, _tn)
-    _cells = f"{_tp}/{_fp}/{_fn}/{_tn}"
-    _tag = '  <- §32 pin' if abs(_T - EVAL_FIXED_THR) < 1e-9 else ''
-    print(f"  {_T:>11.2f} {_a:>7.4f}   {_cells:>18s}{_tag}")
-print("-" * 96)
-print("  Lower anomaly_thr loosens the anomaly gate -> more candidates fire -> TP and FP both rise; Accuracy")
-print("  tracks (const TN + (TP - FP))/N. (This probes the 'drop' baseline only; the table above is at 0.2.)")
+print_fixed_table('acc', '§32')
+print("How to read: both columns are pooled OOF at the PINNED operating point (anomaly_thr=0.2; centroidZ_thr =")
+print("  0.5 for velocity_weight methods, 0.4 otherwise); only the weight knobs are OOF-selected, here by train")
+print("  ACCURACY. Accuracy ~ const+(TP-FP)/N (huge constant TN) so it is compressed near 100% -- read the")
+print("  TP/FP/FN/TN cells alongside it. Recall = TP/(TP+FN) is shown for the SAME configs, so the recall cost")
+print("  of optimizing Accuracy is visible; §32b re-selects those configs by Recall instead.")
+print("  CAVEAT: the non-velocity rows (accel_weight / clf_weight / clf_weight+accel_weight / drop) ride")
+print("  raw-drop candidates with no velocity extrapolation => not apples-to-apples with the velocity rows.")
 
 
 # ----------------------------------------------------------------------------
 
 # Cell 19
+# ===== SECTION (§32b): fixed-threshold comparison table — selection by RECALL — prereqs: §32 =====
+# Identical to §32 in every respect -- same pinned operating point (anomaly_thr=0.2; centroidZ_thr 0.5 vel /
+# 0.4 non-vel), same StratifiedGroupKFold(10) OOF select/test, same weight-knob grid, same pooled confusion
+# matrix, same two reported columns -- EXCEPT the per-fold selection score is RECALL = TP/(TP+FN) instead of
+# Accuracy. So any difference between the two tables is attributable to the selection objective alone.
+#
+# READ WITH CARE: Recall is blind to false alarms. Nothing here penalises FP, so selection walks to whichever
+# weighting fires most on the train folds; expect Recall to rise and Accuracy (~const+(TP-FP)/N) to fall
+# relative to §32, with the FP cell growing. Ties still fall to the first config in grid order (all weights
+# off), so a method whose weighting never improves train Recall ships as the plain unweighted detector.
+# Both tables share _FIXED_CELL_CACHE, so this costs no extra detector passes.
+
+print_fixed_table('recall', '§32b')
+print("How to read: same pooled-OOF quantities as §32, but the per-fold config was chosen by train RECALL.")
+print("  Compare row-by-row against §32: Recall should be >= §32's and Accuracy <= §32's for the same method")
+print("  (both hold only up to fold-level noise -- selection is out-of-fold, so neither is guaranteed).")
+print("  Recall ignores false alarms entirely, so ALWAYS read the FP cell next to it; a large Recall gain")
+print("  bought with a large FP increase is not an improvement for a fall alarm that a caregiver must answer.")
+
+
+# ----------------------------------------------------------------------------
+
+# Cell 20
 # ===== SECTION (§34): fixed-threshold ROC — velocity_weight+clf_weight vs drop — prereqs: §32 =====
 # ONE figure, ONLY the two headline methods (velocity_weight+clf_weight and
 # the bare drop baseline). Each method is frozen to its §32 MODE
@@ -2334,7 +2346,7 @@ print("  headline; this figure is for operating-point shape only.")
 
 # ----------------------------------------------------------------------------
 
-# Cell 20
+# Cell 21
 # ===== SECTION: milestone-5 demo (clf_weight earns earlier prediction) — prereqs: §32 (Cell 40, eval_select_test_fixed), LOFO (aggregate_mode), clf classifier (Cell 33) =====
 # --- Milestone 5 Demo (compare): THREE stacked panels; every method at its §33 policy='none' SHIPPED config, anomaly_thr=0.2 ---
 #   Effective anomaly thr = anomaly_thr / (vel_w*clf_w) at a DECISION FRAME end_win; predicted-Z star at (end_win+gap, est_Z).
@@ -2346,7 +2358,6 @@ print("  headline; this figure is for operating-point shape only.")
 #       first-det V-line is REPLACED by a gt_fall-gap (F-2) V-line; clf 3rd axis.
 #   x-axis truncated to +/-M5_PLOT_MARGIN frames around each fall. Exposes M5_VEL_CFG/M5_VELCLF_CFG/M5_GAP/M5_FALL_F.
 M5_METHODS     = ['drop', 'velocity_weight', 'velocity_weight+clf_weight']
-M5_POLICY      = 'none'
 M5_ANOM_THR    = 0.2
 M5_GAP         = EVAL_GAP
 M5_PRE         = 30          # detection-search window (selection + first-detect)
@@ -2378,7 +2389,7 @@ def _m5_predZ(end_win):
 # §33 shipped MODE config per method (policy='none')
 _m5_cfgs = {}
 for _m in M5_METHODS:
-    _knob, _ = aggregate_mode(eval_select_test_fixed(_m, M5_POLICY)['winners'])
+    _knob, _ = aggregate_mode(eval_select_test_fixed(_m)['winners'])   # §32 selection (by Accuracy)
     assert abs(_knob['centroidZ_thr'] - _m5_cz[_m]) < 1e-9, f"{_m}: shipped centroidZ_thr {_knob['centroidZ_thr']} != {_m5_cz[_m]}"
     _m5_cfgs[_m] = _knob
 M5_VEL_CFG    = _m5_cfgs['velocity_weight']
@@ -2396,7 +2407,7 @@ def _m5_off(frame, F):
 _allF  = [int(x) for x in gt_start_falls]
 _top_c = [F for F in _allF if _pred02('velocity_weight', F) and not _pred02('drop', F)]
 _bot_c = [F for F in _allF if _pred02('velocity_weight+clf_weight', F) and not _pred02('velocity_weight', F)]
-print(f"[M5] shipped policy='{M5_POLICY}' + anomaly_thr={M5_ANOM_THR}, centroidZ_thr=0.4(drop)/0.5(vel,vel+clf):")
+print(f"[M5] shipped §32 config + anomaly_thr={M5_ANOM_THR}, centroidZ_thr=0.4(drop)/0.5(vel,vel+clf):")
 for _m in M5_METHODS:
     print(f"     {_m:32s} {_m5_cfgs[_m]}  -> predicts >=0.2s on {sum(_pred02(_m, F) for F in _allF)}/{len(_allF)} falls")
 print(f"[M5] TOP candidates (velocity_weight>=0.2s & drop fails):       {_top_c}")
@@ -2479,7 +2490,7 @@ for _p in _m5_panels:
 
 # ----------------------------------------------------------------------------
 
-# Cell 21
+# Cell 22
 # --- Milestone 5 Demo: velocity_weight+clf_weight deep look (adds a clf_score_history axis) ---
 # Cell-26-style deep look of velocity_weight+clf_weight on a SECOND bottom-criterion fall (M5_FALL_F:
 # velocity_weight+clf_weight predicts >=0.2s before, velocity_weight does not), at the §33 shipped config +
