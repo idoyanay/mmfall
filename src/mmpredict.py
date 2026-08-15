@@ -149,12 +149,6 @@ class data_preproc:
             return total_processed_pattern, centroidZ_his, centroidVz_his
 
     def proposed_oversampling(self, processed_pointcloud):
-        # # Check the input
-        # point_list = []
-        # for frame in processed_pointcloud:
-        #     point_list.extend(frame)
-        # point_list_np  = np.array(point_list)
-        # assert (point_list_np.shape[-1] == self.features_per_point), ("ERROR: Input processed_pointcloud has different feature length rather than %s!" %(self.features_per_point))
 
         # Do the data oversampling
         processed_pointcloud_oversampled = []
@@ -170,11 +164,6 @@ class data_preproc:
             frame_np    = np.sqrt(N/M)*frame_np + mean - np.sqrt(N/M)*mean # Rescale
             frame_oversampled = frame_np.tolist()
             frame_oversampled.extend([mean]*(N-M)) # Padding with mean
-            # # Check if mean and sigma keeps the same. Comment for saving time.
-            # new_mean    = np.mean(np.array(frame_oversampled), axis=0)
-            # new_sigma   = np.std(np.array(frame_oversampled), axis=0)
-            # assert np.sum(np.abs(new_mean-mean))<1e-5, ("ERROR: Mean rescale and padding error!")
-            # assert np.sum(np.abs(new_sigma-sigma))<1e-5, ("ERROR: Sigma rescale and padding error!")
             processed_pointcloud_oversampled.append(frame_oversampled)
 
         processed_pointcloud_oversampled_np = np.array(processed_pointcloud_oversampled)
@@ -243,57 +232,6 @@ class autoencoder_mdl:
         # Return the uncompiled model
         return Model(inputs, outputs), Z_log_var, Z_mean
 
-    # # Variational Recurrent Autoencoder (HVRAE)
-    # def HVRAE_train(self, train_data, test_data):
-    #     # In one motion pattern we have
-    #     n_frames       = 10
-    #     n_points       = 64
-    #     n_features     = 4
-
-    #     # Dimension is going down for encoding. Decoding is just a reflection of encoding.
-    #     n_intermidiate    = 64
-    #     n_latentdim       = 16
-
-    #     # Define input
-    #     inputs                  = Input(shape=(n_frames, n_points, n_features))
-    #     input_flatten           = TimeDistributed(Flatten(None))(inputs)
-
-    #     # VAE: q(z|X). Input: motion pattern. Output: mean and log(sigma^2) for q(z|X).
-    #     input_flatten           = TimeDistributed(Dense(n_intermidiate, activation='tanh'))(input_flatten)
-    #     Z_mean                  = TimeDistributed(Dense(n_latentdim, activation=None), name='qzx_mean')(input_flatten)
-    #     Z_log_var               = TimeDistributed(Dense(n_latentdim, activation=None), name='qzx_log_var')(input_flatten)
-    #     def sampling(args): # Instead of sampling from Q(z|X), sample epsilon = N(0,I), z = z_mean + sqrt(var) * epsilon
-    #         Z_mean, Z_log_var   = args
-    #         batch_size          = K.shape(Z_mean)[0]
-    #         n_frames            = K.int_shape(Z_mean)[1]
-    #         n_latentdim         = K.int_shape(Z_mean)[2]
-    #         # For reproducibility, we set the seed=37
-    #         epsilon             = K.random_normal(shape=(batch_size, n_frames, n_latentdim), mean=0., stddev=1.0, seed=None)
-    #         Z                   = Z_mean + K.exp(0.5*Z_log_var) * epsilon # The reparameterization trick
-    #         return  Z
-    #     # VAE: sampling z ~ q(z|X) using reparameterization trick. Output: samples of z.
-    #     Z                       = Lambda(sampling)([Z_mean, Z_log_var])
-
-    #     # RNN Autoencoder. Output: reconstructed z.
-    #     encoder_feature         = SimpleRNN(n_latentdim, activation='tanh', return_sequences=False)(Z)
-    #     decoder_feature         = RepeatVector(n_frames)(encoder_feature)
-    #     decoder_feature         = SimpleRNN(n_latentdim, activation='tanh', return_sequences=True)(decoder_feature)
-    #     decoder_feature         = Lambda(lambda x: tf.reverse(x, axis=[-2]))(decoder_feature)
-
-    #     # VAE: p(X|z). Output: mean and log(sigma^2) for p(X|z).
-    #     X_latent                = TimeDistributed(Dense(n_intermidiate, activation='tanh'))(decoder_feature)
-    #     pXz_mean                = TimeDistributed(Dense(n_features, activation=None))(X_latent)
-    #     pXz_logvar              = TimeDistributed(Dense(n_features, activation=None))(X_latent)
-
-    #     # Reshape the output. Output: (n_frames, n_points, n_features*2).
-    #     # In each frame, every point has a corresponding mean vector with length of n_features and a log(sigma^2) vector with length of n_features.
-    #     pXz                     = Concatenate()([pXz_mean, pXz_logvar])
-    #     pXz                     = TimeDistributed(RepeatVector(n_points))(pXz)
-    #     outputs                 = TimeDistributed(Reshape((n_points, n_features*2)))(pXz)
-
-    #     # Build the model
-    #     self.HVRAE_mdl = Model(inputs, outputs)
-    #     print(self.HHVRAE_mdl.summary())
     def HVRAE_train(self, train_data, test_data):
         # Build the model architecture
         self.HVRAE_mdl, Z_log_var, Z_mean = self._build_HVRAE_architecture()
@@ -338,7 +276,6 @@ class autoencoder_mdl:
                 validation_data=(test_data, test_data), # Testing on the normal tesing dataset
                 callbacks=[TensorBoard(log_dir=(self.model_dir + "/../model_history/HVRAE_online"))])
         self.HVRAE_mdl.save(self.model_dir + 'HVRAE_mdl_online.h5')
-        # plot_model(self.HVRAE_mdl, show_shapes =True, to_file=self.model_dir+'HVRAE_mdl_online.png')
         print("INFO: Training is done!")
         print("*********************************************************************")
 
@@ -362,12 +299,6 @@ class autoencoder_mdl:
             return Z_mean + tf.exp(0.5 * Z_log_var) * epsilon
 
 
-        # Load saved model
-        # model = load_model(self.model_dir + 'HVRAE_mdl.h5', compile = False, safe_mode=False, custom_objects={
-        #                                                         'sampling': sampling_predict,
-        #                                                         'tf': tf,
-        #                                                         'Flatten': Flatten,
-        #                                                         'Dense': Dense})
         # 1. Build the empty structure using your local code
         # (This sets up all the custom objects, layers, and lambdas automatically)
         model = self._build_HVRAE_architecture()[0]
@@ -402,7 +333,6 @@ class autoencoder_mdl:
             logvar          = np.reshape(logvar, (batch_size, n_frames, -1))
 
             # E[log_pXz] ~= log_pXz
-            # log_pXz       = K.square(y_true_reshape-mean)/var + logvar
             log_pXz         = np.square(y_true_reshape - mean)/var
             log_pXz         = np.sum(0.5*log_pXz, axis=-1)
 
@@ -531,7 +461,6 @@ class autoencoder_mdl:
                 validation_data=(test_data, test_data), # Testing on the normal tesing dataset
                 callbacks=[TensorBoard(log_dir=(self.model_dir + "/../model_history/HVRAE_SL_online"))])
         self.HVRAE_SL_mdl.save(self.model_dir + 'HVRAE_SL_mdl_online.h5')
-        # plot_model(self.HVRAE_SL_mdl, show_shapes =True, to_file=self.model_dir+'HVRAE_SL_mdl_online.png')
         print("INFO: Training is done!")
         print("*********************************************************************")
 
@@ -554,17 +483,7 @@ class autoencoder_mdl:
             # 3. Apply the reparameterization trick
             return Z_mean + tf.exp(0.5 * Z_log_var) * epsilon
 
-            # Z_mean, Z_log_var   = args
-            # batch_size          = K.shape(Z_mean)[0]
-            # n_frames            = K.int_shape(Z_mean)[1]
-            # n_latentdim         = K.int_shape(Z_mean)[2]
-            # # For reproducibility, we set the seed=37
-            # epsilon             = K.random_normal(shape=(batch_size, n_frames, n_latentdim), mean=0., stddev=1.0, seed=None)
-            # Z                   = Z_mean + K.exp(0.5*Z_log_var) * epsilon # The reparameterization trick
-            # return  Z
 
-        # Load the saved model
-        # model = load_model(self.model_dir + 'HVRAE_SL_mdl.h5', compile = False, custom_objects={'sampling': sampling_predict, 'tf': tf})
 
         # 1. Build the empty structure using your local code
         # (This sets up all the custom objects, layers, and lambdas automatically)
@@ -596,8 +515,6 @@ class autoencoder_mdl:
 
             # E[log_pXz] ~= log_pXz
             # In this case, the loss is MSE
-            # log_pXz         = np.square(y_true_reshape - mean)
-            # log_pXz         = np.sum(0.5*log_pXz, axis=-1)
             log_pXz         = (np.square(y_true_reshape - mean)).mean(axis=-1)
 
             # KL divergence between q(z|x) and p(z)
@@ -677,7 +594,6 @@ class autoencoder_mdl:
                 validation_data=(test_data, test_data), # Testing on the normal tesing dataset
                 callbacks=[TensorBoard(log_dir=(self.model_dir + "/../model_history/RAE_online"))])
         self.RAE_mdl.save(self.model_dir + 'RAE_mdl_online.h5')
-        # plot_model(self.RAE_mdl, show_shapes =True, to_file=self.model_dir+'RAE_mdl_online.png')
         print("INFO: Training is done!")
         print("*********************************************************************")
 
@@ -685,15 +601,12 @@ class autoencoder_mdl:
         inferencedata = np.array(inferencedata)
         K.clear_session()
 
-        # Load the saved model
-        # model = load_model(self.model_dir + 'RAE_mdl.h5', compile = True, custom_objects={'tf': tf})
         model = self._build_RAE_architecture()
 
         # 2. Fill it with the trained numbers
         model.load_weights(self.model_dir + 'RAE_mdl.h5')
         model.compile(loss=mse)
 
-        # plot_model(model, show_shapes =True, to_file=self.model_dir+'RAE_model.png')
         print("INFO: Start to predict...")
         all_predictions     = model.predict(inferencedata, batch_size=64, verbose=0)
         mse_per_point       = np.mean(np.square(inferencedata - all_predictions), axis=-1)
@@ -1102,7 +1015,6 @@ class compute_metric_early_predict:
 
 # Cell 5
 # ===== SETUP: project_path + plotting/cluster helpers (plot_fall_window, cluster_detections, cluster_overlaps, local_maxima_top_n) =====
-# project_path = '/Users/idoyanay/projects/personal_projects/mmpredict/'
 project_path = '/content/drive/MyDrive/mmpredict/'
 
 def plot_fall_window(gt_frame, centroidZ_history, loss_histories,
@@ -1325,7 +1237,6 @@ n_skipped = 0
 for gt_frame in gt_falls_idx:
     current_fall_indexes = set()
     anchor = int(gt_frame)
-    # print(f"frame index: {gt_frame}, centroid height: {centroidZ_np[anchor]:.3g}")
     print(f"gt_frame index: {anchor}")
     # If the GT frame itself isn't below threshold, search nearby for the closest one
     if centroidZ_np[anchor] > centroid_thr:
@@ -1339,10 +1250,7 @@ for gt_frame in gt_falls_idx:
                 anchor = anchor + offset
                 found = True
                 break
-        if found:
-            print(f"  -> gt_frame {int(gt_frame)} centroidZ={centroidZ_np[int(gt_frame)]:.3f} > {centroid_thr}, shifted to {anchor} (offset={anchor - int(gt_frame):+d}, centroidZ={centroidZ_np[anchor]:.3f})")
-        else:
-            print(f"  -> gt_frame {int(gt_frame)} centroidZ={centroidZ_np[int(gt_frame)]:.3f} > {centroid_thr}, no frame below threshold within ±{search_radius} — SKIPPED")
+        if not found:                      # no frame below threshold within +/-search_radius
             n_skipped += 1
             continue
 
@@ -1408,7 +1316,6 @@ for gt_frame in gt_falls_idx:
             print(f"  WARNING: GT {gt_frame} -> hit_frame {best_f}: backward centroidZ is NOT monotonically decreasing")
             print(f"    backward centroidZ: {[f'{v:.3f}' for v in backward_frames]}")
 
-        print(f"  GT {gt_frame} -> hit_ground frame {best_f} (score={best_score:.3f}, centroidZ={centroidZ_np[best_f]:.3f})")
         gt_start_falls.append(best_f)
     else:
         print(f"  WARNING: GT {gt_frame} -> no valid hit_ground frame found (all candidates above 0.5m)")
@@ -2241,25 +2148,25 @@ def _fmt_knob(knob):
 # ----------------------------------------------------------------------------
 
 # Cell 18
-# ===== SECTION (§32): fixed-threshold Accuracy comparison table (four parsimony policies) — prereqs: §29, §30 =====
-# A variant of §30 with a SINGLE flow (Accuracy) and BOTH thresholds PINNED instead of swept:
+# ===== SECTION (§32): fixed-threshold Accuracy comparison table — prereqs: §29 =====
+# A SINGLE flow (Accuracy) with BOTH thresholds PINNED instead of swept:
 #   * anomaly_thr  = 0.2 for EVERY method (no EVAL_THR_GRID sweep -- scored at the single T=0.2).
 #   * centroidZ_thr = 0.5 for methods that INCLUDE velocity_weight, 0.4 for those that DON'T.
 # Only the WEIGHT knobs (velocity scale/power, scale_accel, scale_clf) are still selected per fold by TRAIN
 # Accuracy via the shared StratifiedGroupKFold(10) OOF (decide on 9 train folds, apply to held-out, pool).
-# Adds clf_weight+accel_weight to the §30 set. REUSES §29's cached per-knob (fF,fB) filtered to the pinned
-# centroidZ_thr (so the 6 EVAL_METHODS cost nothing extra; only clf_weight+accel_weight runs a fresh detector
-# grid) and §29's eval_confusion at T=0.2. Prints ONE table per parsimony policy with ONLY the Accuracy column
-# + A TP/FP/FN/TN, plus the Accuracy-axis monotonicity check. Winners cached in EVAL_FIXED_CACHE for the §33 ROC.
+# Selection is plain argmax of train Accuracy -- ties fall to the FIRST config in grid order, which is the
+# all-weights-off one (scale/scale_accel/scale_clf = 0), so a tie ships the unweighted detector. Accuracy is
+# near-degenerate here (huge constant TN), so ties are common: read the TP/FP/FN/TN cells, not just A:Acc.
+# REUSES §29's cached per-knob (fF,fB) filtered to the pinned centroidZ_thr and §29's eval_confusion at T=0.2.
+# Winners are cached in EVAL_FIXED_CACHE and consumed by the §34 ROC.
 
-EVAL_FIXED_METHODS = EVAL_METHODS + ['clf_weight+accel_weight']   # §30 set + the new combo (drop added below)
+EVAL_FIXED_METHODS = EVAL_METHODS + ['clf_weight+accel_weight']   # + the extra combo (drop added below)
 _FIXED_ALL_METHODS = EVAL_FIXED_METHODS + [EVAL_BASELINE]
-_FIXED_METHOD_ID   = {canonical_method(m): i for i, m in enumerate(_FIXED_ALL_METHODS)}   # stable tol_1se RNG id
 _FIXED_OP_IDX      = int(np.argmin(np.abs(EVAL_THR_GRID - 0.2)))  # grid index of the 0.2 operating threshold
-EVAL_FIXED_THR     = float(EVAL_THR_GRID[_FIXED_OP_IDX])          # pin anomaly_thr to the GRID value (==0.2) so §33 matches
+EVAL_FIXED_THR     = float(EVAL_THR_GRID[_FIXED_OP_IDX])          # pin anomaly_thr to the GRID value (==0.2) so §34 matches
 _FIXED_THR1        = np.array([EVAL_FIXED_THR])                   # 1-element grid for vectorized train scoring
-EVAL_FIXED_CACHE   = {}    # (canonical_method, policy) -> select/test result (consumed by §33)
-_FIXED_ACC_CACHE   = {}    # canonical_method -> (per_knob_filtered, acc[fold][knob])  (policy-INDEPENDENT)
+EVAL_FIXED_CACHE   = {}    # canonical_method -> select/test result (consumed by §34)
+_FIXED_ACC_CACHE   = {}    # canonical_method -> (per_knob_filtered, acc[fold][knob])
 
 
 def _fixed_cz(method):
@@ -2269,8 +2176,7 @@ def _fixed_cz(method):
 
 def _fixed_per_knob_acc(method):
     """Filter §29's cached per-knob (fF,fB) to the pinned centroidZ_thr, then precompute per-fold per-knob TRAIN
-    Accuracy at the fixed threshold. Policy-INDEPENDENT -> cached so the four policies share it. Reuses
-    _eval_per_knob (the only costly detector pass; already cached for the 6 EVAL_METHODS by §30)."""
+    Accuracy at the fixed threshold. Cached per method. Reuses _eval_per_knob (the only costly detector pass)."""
     cmeth = canonical_method(method)
     if cmeth in _FIXED_ACC_CACHE:
         return _FIXED_ACC_CACHE[cmeth]
@@ -2283,43 +2189,30 @@ def _fixed_per_knob_acc(method):
     return per_knob, acc
 
 
-def eval_select_test_fixed(method, policy='none'):
-    """§30-style OOF select/test for ONE method with centroidZ_thr pinned (0.4/0.5 by velocity_weight) and
-    anomaly_thr pinned to EVAL_FIXED_THR. Only the weight knobs are selected, by TRAIN Accuracy at the fixed
-    threshold, per fold; the winner is applied to the held-out fold at the SAME fixed threshold; the 10 held-out
-    folds pool into one OOF confusion matrix. Selection key = (Accuracy, parsimony) -- the threshold is constant
-    so §30's plateau tie-break (LEFT EDGE of the top plateau) is INERT here: there is no plateau to resolve
-    when anomaly_thr is pinned. Cached by (canonical_method, policy)."""
+def eval_select_test_fixed(method):
+    """OOF select/test for ONE method with centroidZ_thr pinned (0.5 vel / 0.4 non-vel) and anomaly_thr pinned
+    to EVAL_FIXED_THR. Only the weight knobs are selected, by TRAIN Accuracy at the fixed threshold, per fold;
+    the winner is applied to the held-out fold at the SAME fixed threshold; the 10 held-out folds pool into one
+    OOF confusion matrix. Selection = argmax train Accuracy; ties -> first in grid order (the all-weights-off
+    config). The threshold is constant, so §29's plateau tie-break is INERT here -- there is no plateau to
+    resolve when anomaly_thr is pinned. Cached by canonical_method."""
     cmeth = canonical_method(method)
-    key = (cmeth, policy)
-    if key in EVAL_FIXED_CACHE:
-        return EVAL_FIXED_CACHE[key]
+    if cmeth in EVAL_FIXED_CACHE:
+        return EVAL_FIXED_CACHE[cmeth]
     per_knob, acc = _fixed_per_knob_acc(method)
     nk = len(per_knob)
-    pflavor = 'n_active' if policy == 'tol_1se' else policy
-    ptups = None if policy == 'none' else [_parsimony_tuple(pflavor, per_knob[k][1]) for k in range(nk)]
     TP = FP = FN = TN = 0
     winners = []
     for f in range(CLF_K):
-        trF, trB, teF, teB = EVAL_FOLDS[f]
+        _trF, _trB, teF, teB = EVAL_FOLDS[f]
         row = acc[f]
-        if policy == 'none':
-            widx = max(range(nk), key=lambda k: row[k])                       # max acc; ties -> first (grid order)
-        elif policy in ('n_active', 'total_scale'):
-            widx = max(range(nk), key=lambda k: (row[k], tuple(-x for x in ptups[k])))   # acc, then simplest
-        else:                                                                 # tol_1se: simplest within 1 boot SE
-            best  = max(row)
-            b_idx = max(range(nk), key=lambda k: row[k])
-            rng   = np.random.default_rng([EVAL_SEED, _FIXED_METHOD_ID[cmeth], f])
-            se    = _boot_se(per_knob[b_idx][2], per_knob[b_idx][3], trF, trB, EVAL_FIXED_THR, 'acc', rng)
-            elig  = [k for k in range(nk) if row[k] >= best - se]
-            widx  = min(elig, key=lambda k: ptups[k])                         # simplest eligible
+        widx = max(range(nk), key=lambda k: row[k])                            # max acc; ties -> first (grid order)
         cfg, _axes, fF, fB = per_knob[widx]
         tp, fp, fn, tn = eval_confusion(fF, fB, teF, teB, EVAL_FIXED_THR)      # apply to held-out at fixed thr
         TP += tp; FP += fp; FN += fn; TN += tn
         winners.append(dict(_canon_inert(cfg), anomaly_thr=EVAL_FIXED_THR))
-    res = dict(method=cmeth, flow='acc', policy=policy, TP=TP, FP=FP, FN=FN, TN=TN, winners=winners)
-    EVAL_FIXED_CACHE[key] = res
+    res = dict(method=cmeth, flow='acc', TP=TP, FP=FP, FN=FN, TN=TN, winners=winners)
+    EVAL_FIXED_CACHE[cmeth] = res
     return res
 
 
@@ -2330,39 +2223,36 @@ _fixed_toks   = {m: parse_method(m) for m in _FIXED_ALL_METHODS}
 _fixed_nested = [(a, b) for a in _FIXED_ALL_METHODS for b in _FIXED_ALL_METHODS
                  if a != b and 'velocity_weight' in _fixed_toks[a] and _fixed_toks[a] < _fixed_toks[b]]
 
-for _policy in EVAL_PARSIMONY:
-    print("=" * 96)
-    print(f"§32  fixed-threshold ACCURACY comparison  |  policy='{_policy}'  |  StratifiedGroupKFold({CLF_K}) OOF, "
-          f"anomaly_thr={EVAL_FIXED_THR:g}, centroidZ_thr=0.5(vel)/0.4(non-vel)")
-    print(f"  causal-TP [F-{EVAL_LB},F-{EVAL_GAP}], block-FP (L={CLF_BLOCK_L}); only weight knobs selected (by train Accuracy).")
-    print("=" * 96)
-    print(f"  {'method':<40s} {'A:Acc':>7s}   {'A TP/FP/FN/TN':>18s}")
-    print("-" * 96)
-    _accs = {}
-    for _m in _FIXED_ALL_METHODS:
-        r = eval_select_test_fixed(_m, _policy)
-        a = flow_score('acc', r['TP'], r['FP'], r['FN'], r['TN'])
-        _accs[canonical_method(_m)] = a
-        _cells = f"{r['TP']}/{r['FP']}/{r['FN']}/{r['TN']}"
-        print(f"  {r['method']:<40s} {a:>7.4f}   {_cells:>18s}")
-    print("-" * 96)
-    _viol = []
-    for _sub, _sup in _fixed_nested:
-        dA = _accs[canonical_method(_sup)] - _accs[canonical_method(_sub)]
-        if dA < -1e-9:
-            _viol.append(f"    {canonical_method(_sup)}  <  {canonical_method(_sub)}:  dAcc={dA:+.4f}")
-    if _viol:
-        print(f"  MONOTONICITY VIOLATIONS (super < nested sub, Accuracy; policy='{_policy}'):")
-        for _v in _viol: print(_v)
-    else:
-        print(f"  monotonicity OK: every nested super-method >= its sub-methods on Accuracy (policy='{_policy}').")
-    print()
-
+print("=" * 96)
+print(f"§32  fixed-threshold ACCURACY comparison  |  StratifiedGroupKFold({CLF_K}) OOF, "
+      f"anomaly_thr={EVAL_FIXED_THR:g}, centroidZ_thr=0.5(vel)/0.4(non-vel)")
+print(f"  causal-TP [F-{EVAL_LB},F-{EVAL_GAP}], block-FP (L={CLF_BLOCK_L}); only weight knobs selected (by train Accuracy).")
+print("=" * 96)
+print(f"  {'method':<40s} {'A:Acc':>7s}   {'A TP/FP/FN/TN':>18s}")
+print("-" * 96)
+_accs = {}
+for _m in _FIXED_ALL_METHODS:
+    r = eval_select_test_fixed(_m)
+    a = flow_score('acc', r['TP'], r['FP'], r['FN'], r['TN'])
+    _accs[canonical_method(_m)] = a
+    _cells = f"{r['TP']}/{r['FP']}/{r['FN']}/{r['TN']}"
+    print(f"  {r['method']:<40s} {a:>7.4f}   {_cells:>18s}")
+print("-" * 96)
+_viol = []
+for _sub, _sup in _fixed_nested:
+    dA = _accs[canonical_method(_sup)] - _accs[canonical_method(_sub)]
+    if dA < -1e-9:
+        _viol.append(f"    {canonical_method(_sup)}  <  {canonical_method(_sub)}:  dAcc={dA:+.4f}")
+if _viol:
+    print("  MONOTONICITY VIOLATIONS (super < nested sub, Accuracy):")
+    for _v in _viol: print(_v)
+else:
+    print("  monotonicity OK: every nested super-method >= its sub-methods on Accuracy.")
+print()
 print("How to read: A:Acc = OOF pooled Accuracy at the PINNED operating point (anomaly_thr=0.2; centroidZ_thr =")
 print("  0.5 for velocity_weight methods, 0.4 otherwise); only the weight knobs are OOF-selected (by train")
 print("  Accuracy). Accuracy ~ const+(TP-FP)/N (huge constant TN) so it is compressed near 100% -- read the")
-print("  TP/FP/FN/TN cells alongside it. clf_weight+accel_weight is NEW vs §30. Winners are cached in")
-print("  EVAL_FIXED_CACHE and consumed by the §33 ROC. (Contrast §30, which SWEEPS both thresholds.)")
+print("  TP/FP/FN/TN cells alongside it. Winners are cached in EVAL_FIXED_CACHE and consumed by the §34 ROC.")
 
 # --- drop-method anomaly_thr sensitivity probe (centroidZ_thr=0.4 pinned; sweep a few LOW thresholds) ---
 # 'drop' has no weight knobs, so its §32 config is unique (just centroidZ_thr=0.4) and the OOF pooled matrix
@@ -2387,28 +2277,25 @@ print("-" * 96)
 print("  Lower anomaly_thr loosens the anomaly gate -> more candidates fire -> TP and FP both rise; Accuracy")
 print("  tracks (const TN + (TP - FP))/N. (This probes the 'drop' baseline only; the table above is at 0.2.)")
 
-# ----------------------------------------------------------------------------
-
 
 # ----------------------------------------------------------------------------
 
 # Cell 19
-# ===== SECTION (§34): fixed-threshold ROC — velocity_weight+clf_weight vs drop (policy='none' only) — prereqs: §31, §32, §33 =====
-# A FOCUSED §33: ONE figure, ONLY policy='none', ONLY the two headline methods (velocity_weight+clf_weight and
-# the bare drop baseline). Identical machinery/look to §33 -- each method frozen to its §32 policy='none' MODE
+# ===== SECTION (§34): fixed-threshold ROC — velocity_weight+clf_weight vs drop — prereqs: §32 =====
+# ONE figure, ONLY the two headline methods (velocity_weight+clf_weight and
+# the bare drop baseline). Each method is frozen to its §32 MODE
 # shipped config (aggregate_mode over the per-fold winners; pinned centroidZ_thr 0.5/0.4 + OOF-selected weight
 # knobs), anomaly_thr swept over EVAL_THR_GRID on ALL falls/blocks (x=FP-count, y=TPR, x capped at FP<=_FPMAX),
 # marker = the PINNED anomaly_thr=EVAL_FIXED_THR. Reuses §31's _pauc/_fmt_knob/_FPMAX/_eval_cmap and §29's
 # knob_flag_thr/cells_over_grid; the frozen config is PRINTED under the figure. Isolates the milestone-5 headline
 # method (velocity_weight+clf_weight) against the raw baseline.
 _roc34_methods = ['velocity_weight+clf_weight', 'drop']
-_roc34_policy  = 'none'
 
 plt.figure(figsize=(9, 6))
 _cfg_lines = []
 for _ci, _m in enumerate(_roc34_methods):
-    _winners = eval_select_test_fixed(_m, _roc34_policy)['winners']
-    _mode_knob, _ = aggregate_mode(_winners)                  # §32 policy='none' MODE shipped config
+    _winners = eval_select_test_fixed(_m)['winners']
+    _mode_knob, _ = aggregate_mode(_winners)                  # §32 MODE shipped config
     _fF, _fB = knob_flag_thr(lofo_scores(_mode_knob, calc_eval))     # over ALL falls/blocks
     _cells = cells_over_grid(_fF, _fB, list(allF), normal_gids)
     _tpr = _cells['TP'] / nF
@@ -2426,21 +2313,21 @@ plt.xlim(0, _FPMAX)                                           # zoom into the op
 plt.ylim(0.0, 1.05)
 plt.xlabel('FP count (per-block false alarms)')
 plt.ylabel('TPR')
-plt.title(f"§34 fixed-thr ROC — velocity_weight+clf_weight vs drop, policy='{_roc34_policy}' "
+plt.title(f"§34 fixed-thr ROC — velocity_weight+clf_weight vs drop "
           f"(MODE shipped config; marker = PINNED anomaly_thr={EVAL_FIXED_THR:g}; legend pAUC over FP<={_FPMAX})")
 plt.legend(loc='lower right', fontsize=9)
 plt.grid(alpha=0.3)
 plt.tight_layout()
 plt.show()
-print(f"[§34] Accuracy flow | policy='{_roc34_policy}' -- frozen MODE config per curve "
+print(f"[§34] Accuracy flow -- frozen MODE config per curve "
       f"(op = PINNED anomaly_thr={EVAL_FIXED_THR:g}; centroidZ_thr pinned 0.5/0.4; pAUC15 over FP<={_FPMAX}):")
 for _l in _cfg_lines:
     print(_l)
 print()
-print(f"§34 focused fixed-thr ROC (policy='none'): velocity_weight+clf_weight vs the bare drop baseline, swept")
-print(f"  over anomaly_thr on ALL data (in-sample, mildly optimistic); marker = pinned anomaly_thr={EVAL_FIXED_THR:g}.")
-print(f"  Same machinery as §33; isolates the milestone-5 headline method against the baseline. §30/§32 OOF")
-print(f"  tables remain the headline.")
+print("§34 focused fixed-thr ROC: velocity_weight+clf_weight vs the bare drop baseline, swept over")
+print(f"  anomaly_thr on ALL data (in-sample, mildly optimistic); marker = pinned anomaly_thr={EVAL_FIXED_THR:g}.")
+print("  Isolates the milestone-5 headline method against the baseline. The §32 OOF table remains the")
+print("  headline; this figure is for operating-point shape only.")
 
 # ----------------------------------------------------------------------------
 
