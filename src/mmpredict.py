@@ -1754,8 +1754,8 @@ def _fmt_knob(knob):
 # Selection is plain argmax of the train score -- ties fall to the FIRST config in grid order, which is the
 # all-weights-off one (scale/scale_accel/scale_clf = 0), so a tie ships the unweighted detector. Accuracy is
 # near-degenerate here (huge constant TN), so ties are common: read the TP/FP/FN/TN cells, not just Acc.
-# The table reports BOTH Accuracy and Recall for every method, regardless of which one drove the selection --
-# so the recall cost of an Accuracy-optimal config is visible. §32b repeats it selecting by Recall.
+# The table reports Accuracy, Recall AND F1 for every method, regardless of which one drove the selection --
+# so the recall / F1 cost of an Accuracy-optimal config is visible. §32b repeats it selecting by F1.
 # REUSES §29's cached per-knob (fF,fB) filtered to the pinned centroidZ_thr and §29's eval_confusion at T=0.2.
 # Winners are cached in EVAL_FIXED_CACHE and consumed by the §34 ROC.
 
@@ -1774,13 +1774,19 @@ def _fixed_cz(method):
 
 
 def fixed_metric(name, tp, fp, fn, tn):
-    """Scalar score at the pinned operating point. 'acc' = (TP+TN)/N -- a (TP-FP) proxy here, since TN is a huge
-    near-constant. 'recall' = TP/(TP+FN) -- the OOF catch rate over falls, blind to false alarms."""
+    """Scalar score at the pinned operating point.
+    'acc'    = (TP+TN)/N   -- a (TP-FP) proxy here, since TN is a huge near-constant.
+    'recall' = TP/(TP+FN)  -- the OOF catch rate over falls, blind to false alarms.
+    'f1'     = harmonic mean of precision and recall -- TN-blind, so it does NOT inherit Accuracy's
+               degeneracy, and unlike recall it is paid for in false alarms. Delegates to fbeta(...,1.0)
+               so it is identical to §29's flow_score('f1')."""
     if name == 'acc':
         n = tp + fp + fn + tn
         return (tp + tn) / n if n else 0.0
     if name == 'recall':
         return tp / (tp + fn) if (tp + fn) else 0.0
+    if name == 'f1':
+        return fbeta(tp, fp, fn, 1.0)
     raise ValueError(f"unknown metric {name!r}")
 
 
@@ -1808,7 +1814,7 @@ def _fixed_per_knob_cells(method):
 
 def eval_select_test_fixed(method, select_by='acc'):
     """OOF select/test for ONE method with centroidZ_thr pinned (0.5 vel / 0.4 non-vel) and anomaly_thr pinned to
-    EVAL_FIXED_THR. Only the weight knobs are selected, by TRAIN `select_by` ('acc' or 'recall') at the fixed
+    EVAL_FIXED_THR. Only the weight knobs are selected, by TRAIN `select_by` ('acc', 'recall' or 'f1') at the fixed
     threshold, per fold; the winner is applied to the held-out fold at the SAME fixed threshold; the 10 held-out
     folds pool into one OOF confusion matrix. Selection = argmax; ties -> first in grid order (the
     all-weights-off config). The threshold is constant, so §29's plateau tie-break is INERT here -- there is no
@@ -1835,21 +1841,22 @@ def eval_select_test_fixed(method, select_by='acc'):
 
 
 def print_fixed_table(select_by, tag):
-    """Print the pooled-OOF comparison table for one selection metric. Reports Accuracy AND Recall for every
-    method (whichever drove the selection), plus the raw pooled cells."""
+    """Print the pooled-OOF comparison table for one selection metric. Reports Accuracy, Recall AND F1 for
+    every method, whichever one drove the selection, plus the raw pooled cells."""
     print("=" * 96)
     print(f"{tag}  fixed-threshold comparison  |  selected by {select_by.upper()}  |  "
           f"StratifiedGroupKFold({CLF_K}) OOF, anomaly_thr={EVAL_FIXED_THR:g}, centroidZ_thr=0.5(vel)/0.4(non-vel)")
     print(f"  causal-TP [F-{EVAL_LB},F-{EVAL_GAP}], block-FP (L={CLF_BLOCK_L}); only weight knobs selected.")
     print("=" * 96)
-    print(f"  {'method':<40s} {'Acc':>7s} {'Recall':>7s}   {'TP/FP/FN/TN':>18s}")
+    print(f"  {'method':<40s} {'Acc':>7s} {'Recall':>7s} {'F1':>7s}   {'TP/FP/FN/TN':>18s}")
     print("-" * 96)
     for _m in _FIXED_ALL_METHODS:
         r = eval_select_test_fixed(_m, select_by)
-        a = fixed_metric('acc',    r['TP'], r['FP'], r['FN'], r['TN'])
+        a  = fixed_metric('acc',    r['TP'], r['FP'], r['FN'], r['TN'])
         rc = fixed_metric('recall', r['TP'], r['FP'], r['FN'], r['TN'])
+        f1 = fixed_metric('f1',     r['TP'], r['FP'], r['FN'], r['TN'])
         _cells = f"{r['TP']}/{r['FP']}/{r['FN']}/{r['TN']}"
-        print(f"  {r['method']:<40s} {a:>7.4f} {rc:>7.3f}   {_cells:>18s}")
+        print(f"  {r['method']:<40s} {a:>7.4f} {rc:>7.3f} {f1:>7.3f}   {_cells:>18s}")
     print("-" * 96)
 
 
@@ -1857,8 +1864,8 @@ print_fixed_table('acc', '§32')
 print("How to read: both columns are pooled OOF at the PINNED operating point (anomaly_thr=0.2; centroidZ_thr =")
 print("  0.5 for velocity_weight methods, 0.4 otherwise); only the weight knobs are OOF-selected, here by train")
 print("  ACCURACY. Accuracy ~ const+(TP-FP)/N (huge constant TN) so it is compressed near 100% -- read the")
-print("  TP/FP/FN/TN cells alongside it. Recall = TP/(TP+FN) is shown for the SAME configs, so the recall cost")
-print("  of optimizing Accuracy is visible; §32b re-selects those configs by Recall instead.")
+print("  TP/FP/FN/TN cells alongside it. Recall = TP/(TP+FN) and F1 are shown for the SAME configs, so the")
+print("  cost of optimizing Accuracy is visible; §32b re-selects those configs by F1 instead.")
 print("  CAVEAT: the non-velocity rows (accel_weight / clf_weight / clf_weight+accel_weight / drop) ride")
 print("  raw-drop candidates with no velocity extrapolation => not apples-to-apples with the velocity rows.")
 
@@ -1866,24 +1873,31 @@ print("  raw-drop candidates with no velocity extrapolation => not apples-to-app
 # ----------------------------------------------------------------------------
 
 # Cell 19
-# ===== SECTION (§32b): fixed-threshold comparison table — selection by RECALL — prereqs: §32 =====
+# ===== SECTION (§32b): fixed-threshold comparison table — selection by F1 — prereqs: §32 =====
 # Identical to §32 in every respect -- same pinned operating point (anomaly_thr=0.2; centroidZ_thr 0.5 vel /
 # 0.4 non-vel), same StratifiedGroupKFold(10) OOF select/test, same weight-knob grid, same pooled confusion
-# matrix, same two reported columns -- EXCEPT the per-fold selection score is RECALL = TP/(TP+FN) instead of
-# Accuracy. So any difference between the two tables is attributable to the selection objective alone.
+# matrix, same three reported columns -- EXCEPT the per-fold selection score is F1 instead of Accuracy. So
+# any difference between the two tables is attributable to the selection objective alone.
 #
-# READ WITH CARE: Recall is blind to false alarms. Nothing here penalises FP, so selection walks to whichever
-# weighting fires most on the train folds; expect Recall to rise and Accuracy (~const+(TP-FP)/N) to fall
-# relative to §32, with the FP cell growing. Ties still fall to the first config in grid order (all weights
-# off), so a method whose weighting never improves train Recall ships as the plain unweighted detector.
+# WHY F1 HERE: Accuracy is near-degenerate at this operating point (TN is a huge near-constant, so
+# Accuracy ~ const + (TP-FP)/N and a vast number of configs tie). F1 = 2PR/(P+R) with P = TP/(TP+FP) and
+# R = TP/(TP+FN) is TN-BLIND, so it does not inherit that degeneracy and discriminates between configs that
+# Accuracy cannot separate. Unlike recall it is not free: every extra false alarm lowers precision, so F1
+# balances catching falls against false alarms instead of maximising catches at any FP cost.
+# fixed_metric('f1', ...) delegates to fbeta(tp, fp, fn, 1.0), the SAME helper §29's flow_score('f1') uses,
+# so the two sections cannot drift.
+#
+# Ties still fall to the first config in grid order (all weights off), so a method whose weighting never
+# improves train F1 ships as the plain unweighted detector. Note fbeta returns 0.0 when TP == 0, so a fold
+# in which no config catches anything is a flat tie and ships that all-weights-off config.
 # Both tables share _FIXED_CELL_CACHE, so this costs no extra detector passes.
 
-print_fixed_table('recall', '§32b')
-print("How to read: same pooled-OOF quantities as §32, but the per-fold config was chosen by train RECALL.")
-print("  Compare row-by-row against §32: Recall should be >= §32's and Accuracy <= §32's for the same method")
+print_fixed_table('f1', '§32b')
+print("How to read: same pooled-OOF quantities as §32, but the per-fold config was chosen by train F1.")
+print("  Compare row-by-row against §32: F1 should be >= §32's for the same method, and Accuracy <= §32's")
 print("  (both hold only up to fold-level noise -- selection is out-of-fold, so neither is guaranteed).")
-print("  Recall ignores false alarms entirely, so ALWAYS read the FP cell next to it; a large Recall gain")
-print("  bought with a large FP increase is not an improvement for a fall alarm that a caregiver must answer.")
+print("  F1 ignores TN, so it is the honest headline under this imbalance; Accuracy stays in the table only")
+print("  as a (TP-FP) proxy. Read the TP/FP/FN/TN cells to see which side of the trade each method took.")
 
 
 # ----------------------------------------------------------------------------
