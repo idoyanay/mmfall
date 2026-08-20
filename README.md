@@ -12,9 +12,9 @@ mmPredict extends the [mmFall](https://github.com/radar-lab/mmfall) project (pap
 ## What mmPredict adds
 
 - **`compute_metric_early_predict`** — causal, predictive evaluator using a backward-looking 10-frame window (detection fires at the *end* of the window, so the decision uses only past frames). Detections are clustered, and a cluster counts as a TP only if it fires in the pre-fall window `[GT - lower_bound, GT - prediction_gap]` (default `lower_bound=5`) — i.e. strictly *before* the fall lands, rewarding early prediction. FP counting uses a ground-truth fall-region mask, so detections that occur *during* a real fall are not penalized.
-- **Composable detection tokens** — instead of a fixed `method` name, the detector is built from `+`-joined component tokens (e.g. `method='velocity_weight+accel_extrapolation+accel_gate'`), parsed once by `parse_method()`. Every combination is reachable — a weight on its own, an extrapolation term without a gate, and so on.
+- **Composable detection tokens** — instead of a fixed `method` name, the detector is built from `+`-joined component tokens (e.g. `method='velocity_weight+clf_weight'`), parsed once by `parse_method()`. Any combination of the *live* tokens is reachable; `ALLOWED_TOKENS = {'velocity_weight', 'accel_weight', 'clf_weight'}` and `parse_method()` raises on anything else.
 - **Velocity extrapolation + drop-ratio weighting** (`velocity_weight`) — extrapolates centroidZ by `Vz·t` for the candidate drop test **and** lowers the effective anomaly threshold proportionally to the predicted drop, enabling earlier, more sensitive detection.
-- **Acceleration tokens** (`accel_extrapolation`, `accel_gate`, `accel_weight`) — second-order (`½·Az·t²`) extrapolation, a free-fall acceleration gate, and an acceleration-severity anomaly weight, for earlier detection and fewer false alarms from controlled descents. See [src/acceleration_method.md](src/acceleration_method.md).
+- **Acceleration tokens** — second-order (`½·Az·t²`) extrapolation, a free-fall acceleration gate, and an acceleration-severity anomaly weight, for earlier detection and fewer false alarms from controlled descents. **Only `accel_weight` is live**: `accel_extrapolation` and `accel_gate` are outside `ALLOWED_TOKENS`, so they were built but never scored. See [src/acceleration_method.md](src/acceleration_method.md).
 - **Supervised Doppler-onset weight** (`clf_weight`) — a leakage-free, per-frame fall-onset probability learned from per-point Doppler dispersion (out-of-fold GroupKFold logistic on DS2), used to lower the effective anomaly threshold where an onset is detected. Improves early-detection TPR/FP within velocity's horizon. See [src/clf_weight.md](src/clf_weight.md).
 
 See [src/compute_metric_early_predict.md](src/compute_metric_early_predict.md) for the full algorithm description.
@@ -83,22 +83,23 @@ Adapts the base algorithm into a causal, predictive detector. Construct it as `c
 
 ### Composable detection tokens
 
-Instead of one fixed `method` name, the detector is assembled from `+`-joined **component tokens** (parsed by `parse_method()`; `canonical_method()` gives an order-independent key for labels/caches). Any combination is valid:
+Instead of one fixed `method` name, the detector is assembled from `+`-joined **component tokens** (parsed by `parse_method()`; `canonical_method()` gives an order-independent key for labels/caches). Any combination of the live tokens is valid; the two rows marked *(unreachable)* are rejected by `parse_method()` and are documented only because the code is still there:
 
 | token | candidate (drop test) | anomaly threshold | filter |
 |---|---|---|---|
 | *(none)* — `drop`/`none`/`''` | raw `Z[end]` drop | binary `loss ≥ thr` | — |
 | `velocity_weight` | adds `Vz·t` | weighted `× (1 + scale·ratio^power)` | — |
-| `accel_extrapolation` | adds `½·clip(Az)·t²` | (also enters the velocity_weight ratio) | — |
+| `accel_extrapolation` *(unreachable)* | adds `½·clip(Az)·t²` | (also enters the velocity_weight ratio) | — |
 | `accel_weight` | — | weighted `× (1 + az_scale·sev^az_power)`, severity from min `Az` | — |
-| `accel_gate` | — | — | require `min Az ≤ −accel_thr` over the recent window |
+| `accel_gate` *(unreachable)* | — | — | require `min Az ≤ −accel_thr` over the recent window |
 | `clf_weight` | — | weighted `× (1 + clf_scale·clf_score^clf_power)`, `clf_score` = supervised onset prob | — |
 
 The candidate drop test is `Z[start_win] − estimated_Z ≥ centroidZ_thr`, where `estimated_Z = Z[end_win]` plus the `Vz·t` term (if `velocity_weight`) and the `½·clip(Az)·t²` term (if `accel_extrapolation`). Examples:
 
 - `method='drop'` (or `''`): raw centroidZ drop + binary anomaly — the causal analogue of the base detector.
 - `method='velocity_weight'`: velocity-extrapolated candidate + drop-ratio-weighted anomaly threshold (earlier, more sensitive detection). Setting `weight_scale=0` recovers an unweighted velocity-extrapolated detector.
-- `method='velocity_weight+accel_extrapolation+accel_gate'`: second-order extrapolation (the `½·Az·t²` term anticipates growing downward velocity) plus a free-fall gate that rejects controlled descents. With `Az ≡ 0` it reduces exactly to `velocity_weight`.
+- `method='velocity_weight+clf_weight'` (**the delivered detector**): the anomaly threshold is the product of the velocity drop-ratio weight (one value per candidate) and a supervised per-frame onset weight.
+- ~~`method='velocity_weight+accel_extrapolation+accel_gate'`~~: second-order extrapolation plus a free-fall gate. **Raises `ValueError`** — both tokens are outside `ALLOWED_TOKENS`.
 - `method='velocity_weight+accel_weight'`: the anomaly threshold is the **product** of the velocity drop-ratio weight and an acceleration-severity weight — the bar drops further only where a predicted drop and a fall-like downward acceleration co-occur.
 
 See [src/acceleration_method.md](src/acceleration_method.md) for the acceleration tokens in full.
