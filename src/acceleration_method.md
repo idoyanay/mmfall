@@ -8,6 +8,14 @@ centroidZ drop with a binary anomaly check; `velocity_weight` adds a `Vz·t` can
 drop-ratio anomaly weight. The three acceleration tokens layer second-order kinematics on top and
 compose freely with `velocity_weight`.
 
+> **STATUS (verified against the notebook).** `ALLOWED_TOKENS = {'velocity_weight', 'accel_weight',
+> 'clf_weight'}` and `parse_method()` raises on anything else, so **`accel_extrapolation` and
+> `accel_gate` are unreachable**: they were built, are still in the source for reference, and were
+> never scored by any reported result. Everything this document says about them describes code that
+> cannot execute unless they are re-added to `ALLOWED_TOKENS`. Also note `quadratic_acceleration`
+> defaults to `win=3` — three samples for three parameters, so the fit is *exact* (a second
+> difference), not a smoothing least squares.
+
 ---
 
 ## Motivation

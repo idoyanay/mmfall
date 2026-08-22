@@ -68,7 +68,7 @@ effective_threshold = anomaly_thr / weight                   # applied to every 
 - `weight_scale` (default 1.0): controls maximum extra weight; `weight_scale=0` makes `velocity_weight` an *unweighted* velocity-extrapolated detector (weight ≡ 1, binary anomaly check)
 - `weight_power` (default 1.0): 1 = linear, 2 = quadratic relationship between drop ratio and weight
 - the `accel_weight` token multiplies in a second factor `1 + az_scale * sev_az^az_power` (severity from `min Az` over the detection pattern); the two factors multiply when both tokens are present -- see [acceleration_method.md](acceleration_method.md)
-- with no weight token present (e.g. bare `drop`, or `accel_extrapolation` / `accel_gate` alone), the original binary anomaly check is used
+- with no weight token present (bare `drop`), the original binary anomaly check is used. (`accel_extrapolation` / `accel_gate` are outside `ALLOWED_TOKENS`, so `parse_method` raises on them — they cannot be passed at all.)
 
 ---
 

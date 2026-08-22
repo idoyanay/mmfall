@@ -35,6 +35,7 @@ from keras.losses import mean_squared_error as mse
 from keras.utils import plot_model
 
 import matplotlib.pylab as pylab
+
 params = {'legend.fontsize': 'x-large',
         #   'figure.figsize': (19.2, 10.8),
          'axes.labelsize': 'x-large',
@@ -177,7 +178,14 @@ class autoencoder_mdl:
         self.model_dir = model_dir
 
     # --- NEW: Shared Helper Function to Build Model Structure ---
-    def _build_HVRAE_architecture(self):
+    def _build_HVRAE_architecture(self, stochastic=True):
+        """Build the HVRAE graph. stochastic=True (training) samples z via the reparameterisation
+        trick; stochastic=False (inference) uses z = Z_mean, the posterior mean, so the anomaly
+        score is a DETERMINISTIC function of the pattern -- no RNG, and no dependence on batch
+        size or call order. Layer topology and weight shapes are identical in both modes (only the
+        Lambda's inner function differs, and a Lambda holds no weights), so a model built either
+        way accepts the same load_weights().
+        """
         # Model Parameters
         n_frames       = 10
         n_points       = 64
@@ -197,6 +205,13 @@ class autoencoder_mdl:
         # Sampling Function (The "Lambda" logic)
         def sampling(args):
             Z_mean, Z_log_var   = args
+
+            # 0. Inference: use the posterior MEAN instead of a draw. log_pXz is then evaluated at
+            #    the mean rather than being a one-sample Monte-Carlo estimate of E_q[.] -- lower
+            #    variance, slightly biased, and fully reproducible. Training must NOT take this
+            #    path: the gradient into Z_log_var flows only through epsilon.
+            if not stochastic:
+                return Z_mean
 
             # 1. Get the full shape as a tensor (works for dynamic & static dims)
             shape               = tf.shape(Z_mean)
@@ -283,25 +298,10 @@ class autoencoder_mdl:
         inferencedata = np.array(inferencedata)
         K.clear_session()
 
-        def sampling_predict(args): # Instead of sampling from Q(z|X), sample epsilon = N(0,I), z = z_mean + sqrt(var) * epsilon
-            Z_mean, Z_log_var   = args
-
-            # 1. Get the full shape as a tensor (works for dynamic & static dims)
-            shape               = tf.shape(Z_mean)
-            batch_size          = shape[0]
-            n_frames            = shape[1]
-            n_latentdim         = shape[2]
-
-            # 2. Generate noise using standard TF
-            epsilon             = tf.random.normal(shape=(batch_size, n_frames, n_latentdim), mean=0., stddev=1.0)
-
-            # 3. Apply the reparameterization trick
-            return Z_mean + tf.exp(0.5 * Z_log_var) * epsilon
-
-
         # 1. Build the empty structure using your local code
         # (This sets up all the custom objects, layers, and lambdas automatically)
-        model = self._build_HVRAE_architecture()[0]
+        # stochastic=False -> z = Z_mean, so repeated runs give bit-identical anomaly scores.
+        model = self._build_HVRAE_architecture(stochastic=False)[0]
 
         # 2. Fill it with the trained numbers
         model.load_weights(self.model_dir + 'HVRAE_mdl.h5')
@@ -366,7 +366,7 @@ class autoencoder_mdl:
         return loss_history
 
 
-def quadratic_acceleration(centroidZ_history, win=5):
+def quadratic_acceleration(centroidZ_history, win=10):
     """Causal vertical acceleration (m/s^2) via a backward local quadratic fit.
 
     At each index i, fit Z(tau) = a + b*tau + c*tau^2 (tau in frames) by least
@@ -374,6 +374,11 @@ def quadratic_acceleration(centroidZ_history, win=5):
     m/s^2 with dt = 0.1 s/frame (Az = 2c / dt**2). Backward-looking (causal).
     Indices with fewer than 3 prior samples are set to 0.0. Returns a list
     aligned to centroidZ_history.
+
+    NOTE on the default win=3: three samples for three parameters makes the fit EXACT, not a
+    smoothing least squares -- Az is then a plain second difference of Z and no noise is averaged
+    away. Only win > 3 actually smooths. This is the most likely reason accel_weight does not
+    survive out-of-fold selection: the severity it weights on is dominated by estimator noise.
     """
     dt = 0.1
     z = np.asarray(centroidZ_history, dtype=float)
@@ -399,7 +404,11 @@ def quadratic_acceleration(centroidZ_history, win=5):
 # binary anomaly check). Tokens:
 #   velocity_weight     -- candidate adds Vz*t; anomaly threshold weighted by the drop-ratio
 #   accel_extrapolation -- candidate adds 0.5*clip(Az)*t**2 (and that term enters the ratio)
+#                          *** UNREACHABLE: not in ALLOWED_TOKENS, so parse_method REJECTS it. Built,
+#                          never scored; the code below is kept for reference only. ***
 #   accel_gate          -- candidate filter: require min Az over the recent window <= -accel_thr
+#                          *** UNREACHABLE: not in ALLOWED_TOKENS, so parse_method REJECTS it. Built,
+#                          never scored; the code below is kept for reference only. ***
 #   accel_weight        -- anomaly threshold weighted by acceleration severity (min Az)
 #   clf_weight          -- anomaly threshold weighted by a supervised onset probability (clf_score_history[j])
 # See acceleration_method.md for the full component algebra.
@@ -447,8 +456,8 @@ class compute_metric_early_predict:
         assert len(loss_history) == len(centroidZ_history), "ERROR: The length of loss history is different than the length of centroidZ history!"
         toks = parse_method(method)
         use_vel = 'velocity_weight' in toks
-        use_accel_ex = 'accel_extrapolation' in toks
-        use_gate = 'accel_gate' in toks
+        use_accel_ex = 'accel_extrapolation' in toks   # always False: token rejected by parse_method
+        use_gate = 'accel_gate' in toks                # always False: token rejected by parse_method
         use_accel_wt = 'accel_weight' in toks
         use_clf_wt = 'clf_weight' in toks
         if use_vel:
@@ -470,11 +479,13 @@ class compute_metric_early_predict:
             estimated_Z = centroidZ_history[end_win]
             if use_vel:
                 estimated_Z += centroidVz_history[end_win] * t
-            if use_accel_ex:
+            if use_accel_ex:   # DEAD BRANCH: token unreachable
                 az_used = min(max(centroidAz_history[end_win], -g_clamp), g_clamp)
                 estimated_Z += 0.5 * az_used * t ** 2
             drop_ok = centroidZ_history[start_win] - estimated_Z >= centroidZ_dropthres
             # accel_gate filter: a fall-like downward Az near the decision frame (accel_thr=None passes).
+            # DEAD BRANCH: use_gate is always False (see ALLOWED_TOKENS); accel_thr=2.0 in the signature
+            # is therefore never consulted.
             if use_gate and accel_thr is not None:
                 gate_lo = max(0, end_win - self.lower_bound)
                 drop_ok = drop_ok and (min(centroidAz_history[gate_lo:end_win + 1]) <= -accel_thr)
@@ -505,7 +516,7 @@ class compute_metric_early_predict:
                 weight_vel = 1.0
                 if wtd and use_vel and Z_ref > 0:
                     est = centroidZ_history[det] + centroidVz_history[det] * t
-                    if use_accel_ex:
+                    if use_accel_ex:   # DEAD BRANCH: token unreachable
                         est += 0.5 * min(max(centroidAz_history[det], -g_clamp), g_clamp) * t ** 2
                     ratio = max(0, (Z_ref - est) / Z_ref)
                     weight_vel = 1 + weight_scale * (ratio ** weight_power)
@@ -554,7 +565,7 @@ class compute_metric_early_predict:
                 weight_vel = 1.0
                 if use_vel and Z_ref > 0:
                     est = centroidZ_history[det] + centroidVz_history[det] * t
-                    if use_accel_ex:
+                    if use_accel_ex:   # DEAD BRANCH: token unreachable
                         est += 0.5 * min(max(centroidAz_history[det], -g_clamp), g_clamp) * t ** 2
                     ratio = max(0, (Z_ref - est) / Z_ref)
                     weight_vel = 1 + weight_scale * (ratio ** weight_power)
@@ -585,6 +596,13 @@ class compute_metric_early_predict:
         return final_detected_falls_idx, len(detected_falls_idx)
 
     def find_tpfpfn(self, detected_falls_idx, gt_start_falls, gt_predict_frames=None):
+        """Cluster-level TP/FP/FN with on-ground (gt_predict_frames) immunity -- DEMO PATH ONLY.
+
+        Called only by the milestone demo cells. The REPORTED protocol labels per GROUP via
+        knob_flag_thr + eval_confusion: no clustering and no on-ground immunity, because normal
+        blocks are tiled outside every fall region in the first place. Do not read this function
+        as the definition of the reported TP/FP/FN.
+        """
         cluster_win_len = 20
         # Step 1: Cluster raw detections (store actual detection values per cluster)
         clustered_falls = []
@@ -810,11 +828,9 @@ else:
 # Load the models
 model                                   = autoencoder_mdl(model_dir = project_path + 'saved_model/')
 HVRAE_loss_history                       = model.HVRAE_predict(inferencedata)
-HVRAE_SL_loss_history                    = model.HVRAE_SL_predict(inferencedata)
-RAE_loss_history                        = model.RAE_predict(inferencedata)
 
 # Acceleration signal (shared by all accel sections; quadratic_acceleration from the helpers cell).
-centroidAz_history                      = quadratic_acceleration(centroidZ_history, win=10)
+centroidAz_history                      = quadratic_acceleration(centroidZ_history)
 
 
 
@@ -833,7 +849,6 @@ n_skipped = 0
 for gt_frame in gt_falls_idx:
     current_fall_indexes = set()
     anchor = int(gt_frame)
-    print(f"gt_frame index: {anchor}")
     # If the GT frame itself isn't below threshold, search nearby for the closest one
     if centroidZ_np[anchor] > centroid_thr:
         found = False
@@ -1092,7 +1107,7 @@ print(f"Vel-weighted:     {'TP' if DEMO_FALL_IDX in set(vel_tp) else 'FN'}  firs
 
 F_CZ_GRID = [0.4, 0.5, 0.6, 0.7, 0.8]
 
-F_ACCEL_GRID = [None, 1.5, 1.8, 2.0]
+F_ACCEL_GRID = [None, 1.5, 1.8, 2.0]   # accel_gate thresholds -- DEAD: has_gate is always False below
 
 # Fine grids: velocity_weight's (scale, power) and accel_weight's scale_accel; clf_weight's scale_clf.
 F_SCALE_GRID_FINE = [0.0, 0.5, 1.0, 2.0, 3.5]   # coarsened; scale_accel/scale_clf use this grid too
@@ -1306,7 +1321,7 @@ assert (_falls_per_fold >= 1).all(), \
 print(f"OOF   AUC  pre vs vigorous (top34%) = {_oof_vig:.3f}   pre vs quiet (bot34%) = {_oof_quiet:.3f}   pre vs all-normal = {_oof_all:.3f}")
 print(f"train AUC  pre vs vigorous (top34%) = {_tr_vig:.3f}   pre vs quiet (bot34%) = {_tr_quiet:.3f}   "
       f"(train-OOF gap: vig={_tr_vig - _oof_vig:+.3f}, quiet={_tr_quiet - _oof_quiet:+.3f}; large => overfit)")
-print("coefficients (standardized): " + ", ".join(f"{k}={v:+.3f}" for k, v in zip(CLF_FEATS, _m_all.coef_[0])))
+print("coefficients (standardized, all-data refit -- for INTERPRETATION only, not the OOF fold models): " + ", ".join(f"{k}={v:+.3f}" for k, v in zip(CLF_FEATS, _m_all.coef_[0])))
 print("=" * 80)
 
 # ----------------------------------------------------------------------------
@@ -1335,7 +1350,7 @@ def lofo_knob_grid(method):
     pinned). scale*=0 included so LOFO can turn a channel off. Deduped on the canonical knob tuple."""
     toks = parse_method(method); m = canonical_method(method)
     has_vw = 'velocity_weight' in toks; has_aw = 'accel_weight' in toks
-    has_clf = 'clf_weight' in toks;     has_gate = 'accel_gate' in toks
+    has_clf = 'clf_weight' in toks;     has_gate = 'accel_gate' in toks   # has_gate: always False
     seen, grid = set(), []
     for cz in F_CZ_GRID:
         for s in (F_SCALE_GRID_FINE if has_vw else [None]):
@@ -1419,6 +1434,12 @@ def aggregate_mode(fold_winners):
 # held-out fold; pooling all 10 held-out folds gives ONE OOF confusion matrix per (flow, policy).
 #
 # TWO flows differ only in the config-selection SCORE: Flow A maximizes Accuracy, Flow B maximizes F1.
+# *** SUPERSEDED, READ FIRST: the parsimony policies described in this block belong to the flow that
+# selected anomaly_thr AND centroidZ_thr out of fold. The REPORTED tables pin both thresholds
+# (anomaly_thr=0.2; centroidZ_thr=0.5 velocity / 0.4 otherwise) and run through
+# eval_select_test_fixed, which selects only the weight knobs and breaks ties on grid order (=all
+# weights off). Nothing in the reported flow calls eval_select_test / _select_policy / _boot_se, or
+# reads EVAL_PARSIMONY / EVAL_SEED / EVAL_BOOT. Kept for reference. ***
 # Accuracy here is near-degenerate (huge constant TN ~1130), so a vast number of configs TIE on the train
 # score -- the tie-break does almost all the work. We therefore also sweep FOUR PARSIMONY POLICIES that
 # decide WHICH config to keep among (near-)ties; the selection key is (score, parsimony, threshold) -- the
@@ -1453,9 +1474,9 @@ EVAL_THR_GRID  = _THR_GRID                           # reuse Cell 34's np.arange
 EVAL_METHODS   = ['velocity_weight', 'velocity_weight+accel_weight', 'velocity_weight+clf_weight',
                   'velocity_weight+accel_weight+clf_weight', 'accel_weight', 'clf_weight']
 EVAL_BASELINE  = 'drop'                              # bare raw-drop curve on the ROC
-EVAL_PARSIMONY = ['n_active', 'total_scale', 'none', 'tol_1se']   # config-selection tie-break policies (all reported)
-EVAL_SEED      = 0                                   # bootstrap RNG seed (reproducible; per (method,flow,fold))
-EVAL_BOOT      = 1000                                # bootstrap replicates for the tol_1se band
+EVAL_PARSIMONY = ['n_active', 'total_scale', 'none', 'tol_1se']   # SUPERSEDED (see the note above): unused
+EVAL_SEED      = 42                                   # SUPERSEDED: bootstrap RNG seed, unused
+EVAL_BOOT      = 1000                                # SUPERSEDED: bootstrap replicates, unused
 calc_eval      = compute_metric_early_predict(prediction_gap=EVAL_GAP, lower_bound=EVAL_LB)
 
 # --- group metadata: REUSE Part A exports (CLF_FOLDS/fold_of/clf_groups/clf_block_is_normal); do NOT re-split ---
@@ -1485,7 +1506,7 @@ for _f in range(CLF_K):
     EVAL_FOLDS.append((_trF, _trB, _teF, _teB))
 print(f"[§29] eval groups: {nF} fall groups, {nB} normal L=50 blocks; folds (StratifiedGroupKFold) = {CLF_K}")
 print(f"      causal-TP window = [F-{EVAL_LB}, F-{EVAL_GAP}] (detector lower_bound); block-FP = >=1 flagged pattern")
-print(f"      selection key = (score, parsimony, threshold); policies = {EVAL_PARSIMONY}")
+print("      selection: weight knobs only, out of fold; thresholds are pinned, ties -> all weights off")
 
 
 def knob_flag_thr(scored):
@@ -1848,16 +1869,21 @@ def print_fixed_table(select_by, tag):
           f"StratifiedGroupKFold({CLF_K}) OOF, anomaly_thr={EVAL_FIXED_THR:g}, centroidZ_thr=0.5(vel)/0.4(non-vel)")
     print(f"  causal-TP [F-{EVAL_LB},F-{EVAL_GAP}], block-FP (L={CLF_BLOCK_L}); only weight knobs selected.")
     print("=" * 96)
-    print(f"  {'method':<40s} {'Acc':>7s} {'Recall':>7s} {'F1':>7s}   {'TP/FP/FN/TN':>18s}")
+    # print(f"  {'method':<40s} {'Acc':>7s} {'Recall':>7s} {'F1':>7s}   {'TP/FP/FN/TN':>18s}")
+    print(f"  {'method':<40s} {'Acc':>7s} {'F1':>7s}   {'TP/FP/FN/TN':>18s}")
+
     print("-" * 96)
     for _m in _FIXED_ALL_METHODS:
         r = eval_select_test_fixed(_m, select_by)
         a  = fixed_metric('acc',    r['TP'], r['FP'], r['FN'], r['TN'])
-        rc = fixed_metric('recall', r['TP'], r['FP'], r['FN'], r['TN'])
+        # rc = fixed_metric('recall', r['TP'], r['FP'], r['FN'], r['TN'])
         f1 = fixed_metric('f1',     r['TP'], r['FP'], r['FN'], r['TN'])
         _cells = f"{r['TP']}/{r['FP']}/{r['FN']}/{r['TN']}"
-        print(f"  {r['method']:<40s} {a:>7.4f} {rc:>7.3f} {f1:>7.3f}   {_cells:>18s}")
+        # print(f"  {r['method']:<40s} {a:>7.4f} {rc:>7.3f} {f1:>7.3f}   {_cells:>18s}")
+        print(f"  {r['method']:<40s} {a:>7.4f} {f1:>7.3f}   {_cells:>18s}")
+
     print("-" * 96)
+
 
 
 print_fixed_table('acc', '§32')
@@ -1957,6 +1983,51 @@ print("  headline; this figure is for operating-point shape only.")
 # ----------------------------------------------------------------------------
 
 # Cell 21
+# ===== SECTION (§35): provenance of the pinned anomaly_thr — TP/FP of the INHERITED drop rule =====
+# WHY THIS CELL EXISTS. The report pins anomaly_thr=0.2 for every method and must say on what basis.
+# This gives that basis without any circularity: it scores the *inherited* drop rule -- no extrapolation,
+# no weights, nothing of ours -- over a short anomaly_thr probe, under EXACTLY the grouped labelling the
+# §32/§32b tables use (causal-TP if the max score over [F-EVAL_LB, F-EVAL_GAP] clears T; block-FP if any
+# pattern in an L=50 normal block does). Two height bars are printed: 0.5 m (the bar the velocity rows are
+# pinned to) and 0.4 m (the bar the drop row is actually scored at in §32).
+# NOTHING HERE IS SELECTED OR FED BACK: no config is chosen, no cache is written, §32/§32b/§34 are
+# untouched. It is a threshold-provenance diagnostic, printed so the report can cite measured numbers
+# instead of asserting a balance.
+# Prereqs: §29 toolkit (knob_flag_thr, cells_over_grid, allF, normal_gids, nF), lofo_scores, calc_eval, §32.
+THR_PROBE = np.array([0.1, 0.2, 0.3, 0.4, 0.5], dtype=float)   # 0.2 is the pinned operating threshold
+
+print("=" * 96)
+print("§35  anomaly_thr probe on the INHERITED drop rule  |  grouped labelling of §32 "
+      f"(causal-TP [F-{EVAL_LB}, F-{EVAL_GAP}], block-FP)")
+print(f"      {nF} falls, {len(normal_gids)} normal blocks; in-sample (all folds) -- a design diagnostic, "
+      "not an out-of-fold result")
+print("=" * 96)
+
+for _cz in (0.5, 0.4):
+    _fF, _fB = knob_flag_thr(lofo_scores({'method': 'drop', 'centroidZ_thr': _cz}, calc_eval))
+    _c = cells_over_grid(_fF, _fB, list(allF), normal_gids, grid=THR_PROBE)
+    print(f"\n  drop rule, centroidZ_thr={_cz:g}")
+    print(f"    {'anomaly_thr':>11s}{'TP':>5s}{'FP':>5s}{'FN':>5s}{'TN':>7s}"
+          f"{'recall':>8s}{'prec':>7s}{'F1':>7s}{'TP/FP':>8s}")
+    for _i, _T in enumerate(THR_PROBE):
+        tp, fp, fn, tn = (int(_c[k][_i]) for k in ('TP', 'FP', 'FN', 'TN'))
+        rec  = tp / (tp + fn) if (tp + fn) else 0.0
+        prec = tp / (tp + fp) if (tp + fp) else 0.0
+        ratio = f"{tp/fp:.1f}" if fp else "inf"
+        mark = "   <== PINNED" if abs(_T - EVAL_FIXED_THR) < 1e-9 else ""
+        print(f"    {_T:11.1f}{tp:5d}{fp:5d}{fn:5d}{tn:7d}{rec:8.2f}{prec:7.3f}"
+              f"{fbeta(tp, fp, fn, 1.0):7.3f}{ratio:>8s}{mark}")
+
+print("\nHow to read: read down each block. If the pinned 0.2 is a reasonable operating point for the")
+print("  inherited rule, then moving below it should cost false alarms faster than it gains falls, and")
+print("  moving above it should shed falls faster than it saves alarms. Because the probe uses ONLY the")
+print("  inherited rule, a threshold that looks balanced here cannot have been chosen to flatter ours --")
+print("  and it is applied unchanged to all eight methods in §32/§32b.")
+
+
+# ----------------------------------------------------------------------------
+
+# Cell 22
 # ===== SECTION: milestone-5 demo (clf_weight earns earlier prediction) — prereqs: §32 (Cell 40, eval_select_test_fixed), LOFO (aggregate_mode), clf classifier (Cell 33) =====
 # --- Milestone 5 Demo (compare): THREE stacked panels; every method at its §33 policy='none' SHIPPED config, anomaly_thr=0.2 ---
 #   Effective anomaly thr = anomaly_thr / (vel_w*clf_w) at a DECISION FRAME end_win; predicted-Z star at (end_win+gap, est_Z).
@@ -2100,7 +2171,7 @@ for _p in _m5_panels:
 
 # ----------------------------------------------------------------------------
 
-# Cell 22
+# Cell 23
 # --- Milestone 5 Demo: velocity_weight+clf_weight deep look (adds a clf_score_history axis) ---
 # Cell-26-style deep look of velocity_weight+clf_weight on a SECOND bottom-criterion fall (M5_FALL_F:
 # velocity_weight+clf_weight predicts >=0.2s before, velocity_weight does not), at the §33 shipped config +

@@ -7,6 +7,16 @@ out-of-fold partition from the `clf_weight` classifier (Cell 33). For that parti
 see [clf_weight.md](clf_weight.md); for the base causal detector see
 [compute_metric_early_predict.md](compute_metric_early_predict.md).
 
+> **STATUS (verified against the notebook).** The **§29–§31 flow described below is superseded and
+> uncalled**: nothing invokes `eval_select_test`, `_select_policy` or `_boot_se`, and no reported
+> output reads `EVAL_PARSIMONY` / `EVAL_SEED` / `EVAL_BOOT`. The **reported** protocol is the
+> fixed-operating-point one: both thresholds are pinned (`anomaly_thr = 0.2` for every method;
+> `centroidZ_thr = 0.5` for `velocity_weight` methods, `0.4` otherwise), only the weight knobs are
+> selected out of fold, ties fall to grid order (= all weights off), and the whole selection is run
+> twice — by Accuracy and by F1 — over eight methods, via `eval_select_test_fixed`. There is no
+> parsimony policy, no bootstrap and no Wilson interval in the reported path. The parsimony sections
+> below are kept as a record of how the protocol got here.
+
 ---
 
 ## What it produces
