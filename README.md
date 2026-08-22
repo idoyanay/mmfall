@@ -2,6 +2,8 @@
 
 mmPredict extends the [mmFall](https://github.com/radar-lab/mmfall) project (paper: [arXiv:2003.02386](https://arxiv.org/abs/2003.02386)) from post-hoc fall **detection** to early fall **prediction**. The base project detects falls after they happen using a centered-window algorithm; mmPredict predicts falls before they complete using velocity- and acceleration-based extrapolation and causal anomaly detection.
 
+📘 **[Project Book (PDF)](project_book.pdf)** — full write-up: approach, evaluation protocol, and results.
+
 ## What mmFall provides (base project)
 
 - 4D mmWave radar data pipeline (TI AWR1843BOOST point cloud → motion patterns)
@@ -39,11 +41,11 @@ jupyter notebook src/mmpredict.ipynb
 
 `src/mmpredict.py` is an auto-generated script version of the same notebook code.
 
-Utility scripts:
+Utility scripts (in [`scripts/`](scripts/)):
 ```bash
-python combine.py --filedir data/DS2/         # merge multiple .npy recordings + .csv ground truth
-python data_visualizer.py --gtfile <raw.npy> --binfile <processed.npy>  # 3D animated point cloud
-python data_analyzer.py --test <test.npy> --prediction <pred.npy> --raw <raw.npy>  # point-by-point inspection
+python scripts/combine.py --filedir data/DS2/         # merge multiple .npy recordings + .csv ground truth
+python scripts/data_visualizer.py --gtfile <raw.npy> --binfile <processed.npy>  # 3D animated point cloud
+python scripts/data_analyzer.py --test <test.npy> --prediction <pred.npy> --raw <raw.npy>  # point-by-point inspection
 ```
 
 ## Models

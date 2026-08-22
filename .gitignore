@@ -3,3 +3,23 @@
 
 # Jupyter
 .ipynb_checkpoints/
+
+# Local-only agent instructions
+CLAUDE.md
+.claude/
+
+# Scratch / generated
+__pycache__/
+colab_results/
+notes.txt
+*.textClipping
+venv/
+
+# Project book: only the built PDF is tracked (see repo root)
+src/project_book_dir/
+
+# Notebook backups / snapshots
+src/mmpredict_backup.ipynb
+src/mmpredict_prev_ver.ipynb
+src/mmpredict_18_8.ipynb
+src/mmpredict_drive_version.py

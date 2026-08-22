@@ -99,7 +99,7 @@
 - **"iid" overstates it** — radius-9, no-embargo guarantees *no shared frames*, not independence (motion
   stays autocorrelated just past 9 frames; accepted).
 - **DS2 is one continuous recording** (`data/README.md`) → fixed-length blocks are the correct unit. *If
-  DS2 is ever rebuilt by merging recordings via `combine.py`, prefer real session boundaries as groups.*
+  DS2 is ever rebuilt by merging recordings via `scripts/combine.py`, prefer real session boundaries as groups.*
 - The detector reads `clf_score_history[j]` at candidate frames **anywhere** → purge train-side rather
   than delete patterns.
 - **(B)'s justification rests on the skew being real** — confirmed: normal-stretch sizes range
