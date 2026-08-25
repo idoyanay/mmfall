@@ -16,10 +16,10 @@ mmPredict extends the [mmFall](https://github.com/radar-lab/mmfall) project (pap
 - **`compute_metric_early_predict`** — causal, predictive evaluator using a backward-looking 10-frame window (detection fires at the *end* of the window, so the decision uses only past frames). Detections are clustered, and a cluster counts as a TP only if it fires in the pre-fall window `[GT - lower_bound, GT - prediction_gap]` (default `lower_bound=5`) — i.e. strictly *before* the fall lands, rewarding early prediction. FP counting uses a ground-truth fall-region mask, so detections that occur *during* a real fall are not penalized.
 - **Composable detection tokens** — instead of a fixed `method` name, the detector is built from `+`-joined component tokens (e.g. `method='velocity_weight+clf_weight'`), parsed once by `parse_method()`. Any combination of the *live* tokens is reachable; `ALLOWED_TOKENS = {'velocity_weight', 'accel_weight', 'clf_weight'}` and `parse_method()` raises on anything else.
 - **Velocity extrapolation + drop-ratio weighting** (`velocity_weight`) — extrapolates centroidZ by `Vz·t` for the candidate drop test **and** lowers the effective anomaly threshold proportionally to the predicted drop, enabling earlier, more sensitive detection.
-- **Acceleration tokens** — second-order (`½·Az·t²`) extrapolation, a free-fall acceleration gate, and an acceleration-severity anomaly weight, for earlier detection and fewer false alarms from controlled descents. **Only `accel_weight` is live**: `accel_extrapolation` and `accel_gate` are outside `ALLOWED_TOKENS`, so they were built but never scored. See [src/acceleration_method.md](src/acceleration_method.md).
-- **Supervised Doppler-onset weight** (`clf_weight`) — a leakage-free, per-frame fall-onset probability learned from per-point Doppler dispersion (out-of-fold GroupKFold logistic on DS2), used to lower the effective anomaly threshold where an onset is detected. Improves early-detection TPR/FP within velocity's horizon. See [src/clf_weight.md](src/clf_weight.md).
+- **Acceleration tokens** — second-order (`½·Az·t²`) extrapolation, a free-fall acceleration gate, and an acceleration-severity anomaly weight, for earlier detection and fewer false alarms from controlled descents. **Only `accel_weight` is live**: `accel_extrapolation` and `accel_gate` are outside `ALLOWED_TOKENS`, so they were built but never scored. See the [Project Book](project_book.pdf), §*What else we tried, and how it is built*.
+- **Supervised Doppler-onset weight** (`clf_weight`) — a leakage-free, per-frame fall-onset probability learned from per-point Doppler dispersion (out-of-fold GroupKFold logistic on DS2), used to lower the effective anomaly threshold where an onset is detected. Improves early-detection TPR/FP within velocity's horizon. See the [Project Book](project_book.pdf), §*The detector in detail* and the leakage-control appendix.
 
-See [src/compute_metric_early_predict.md](src/compute_metric_early_predict.md) for the full algorithm description.
+See the [Project Book](project_book.pdf), §*The causal reframing*, for the full algorithm description.
 
 ## Setup
 
@@ -38,8 +38,6 @@ The main entry point is the Jupyter notebook:
 ```bash
 jupyter notebook src/mmpredict.ipynb
 ```
-
-`src/mmpredict.py` is an auto-generated script version of the same notebook code.
 
 Utility scripts (in [`scripts/`](scripts/)):
 ```bash
@@ -104,7 +102,7 @@ The candidate drop test is `Z[start_win] − estimated_Z ≥ centroidZ_thr`, whe
 - ~~`method='velocity_weight+accel_extrapolation+accel_gate'`~~: second-order extrapolation plus a free-fall gate. **Raises `ValueError`** — both tokens are outside `ALLOWED_TOKENS`.
 - `method='velocity_weight+accel_weight'`: the anomaly threshold is the **product** of the velocity drop-ratio weight and an acceleration-severity weight — the bar drops further only where a predicted drop and a fall-like downward acceleration co-occur.
 
-See [src/acceleration_method.md](src/acceleration_method.md) for the acceleration tokens in full.
+See the [Project Book](project_book.pdf), §*What else we tried, and how it is built*, for the acceleration tokens in full.
 
 ### Anomaly-threshold weighting
 
@@ -128,7 +126,7 @@ The causal evaluator relies on three ground-truth datasets derived from the raw 
 - **`DS2_PREDICT`** — every frame where the person is on the ground (centroidZ below threshold); used as the fall-region mask (`gt_predict_frames`) for FP filtering.
 - **`DS2_PREDICT_FIRSTS`** — the first frame of each on-ground region.
 
-See [src/compute_metric_early_predict.md](src/compute_metric_early_predict.md) for how these feed the TP/FP/FN scoring.
+See the [Project Book](project_book.pdf), §*Ground truth* and §*Metrics*, for how these feed the TP/FP/FN scoring.
 
 ## Results
 

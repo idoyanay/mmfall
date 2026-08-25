@@ -8,6 +8,14 @@
 CLAUDE.md
 .claude/
 
+# Documentation: README.md at the repo root is the only tracked markdown.
+# Every other .md is a local working note; the project book (project_book.pdf)
+# is the public write-up. The vendored ROS serial README is exempt.
+*.md
+*.MD
+!/README.md
+!src/ros/src/serial/README.md
+
 # Scratch / generated
 __pycache__/
 colab_results/
@@ -23,3 +31,12 @@ src/mmpredict_backup.ipynb
 src/mmpredict_prev_ver.ipynb
 src/mmpredict_18_8.ipynb
 src/mmpredict_drive_version.py
+
+# Generated mirror of the notebook (src/mmpredict.ipynb is the source of truth)
+src/mmpredict.py
+
+# Scratch scripts kept out of the repo root
+src/_hvrae_predict_annotated.py
+
+# Presentations / local binaries
+*.pptx
